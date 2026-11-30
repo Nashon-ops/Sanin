@@ -127,6 +127,7 @@ object StreamLocalProxy {
         js: Boolean = false,
         subtitle: Boolean = false,
         warm: Boolean = false,
+        variant: Int? = null,
     ): String {
         val params = mutableListOf(
             "url=" + URLEncoder.encode(original, "UTF-8"),
@@ -139,6 +140,7 @@ object StreamLocalProxy {
         if (js) params += "js=1"
         if (subtitle) params += "sub=1"
         if (warm) params += "warm=1"
+        variant?.let { params += "variant=$it" }
         return baseUrl() + "?" + params.joinToString("&")
     }
 
@@ -179,6 +181,7 @@ object StreamLocalProxy {
                 val js = params["js"] == "1"
                 val subtitle = params["sub"] == "1"
                 val warm = params["warm"] == "1"
+                val variant = params["variant"]?.toIntOrNull()
 
                 val pkBytes = pk?.let { runCatching { android.util.Base64.decode(it, android.util.Base64.DEFAULT) }.getOrNull() }
                 val maskBytes = mask?.let { runCatching { android.util.Base64.decode(it, android.util.Base64.DEFAULT) }.getOrNull() }
@@ -186,9 +189,9 @@ object StreamLocalProxy {
                 if (warm) warmHost(url, referer)
 
                 if (subtitle || !isManifest(url, em)) {
-                    serveStream(s, url, referer, origin, maskBytes, js)
+                    serveStream(s, url, referer, origin, maskBytes, js, subtitle)
                 } else {
-                    serveManifest(s, url, referer, origin, pkBytes, maskBytes, em, js)
+                    serveManifest(s, url, referer, origin, pkBytes, maskBytes, em, js, variant)
                 }
             }
         } catch (e: UnknownHostException) {
@@ -213,6 +216,7 @@ object StreamLocalProxy {
         mask: ByteArray?,
         em: Boolean,
         js: Boolean,
+        variant: Int? = null,
     ) {
 
         if (js) {
@@ -221,7 +225,7 @@ object StreamLocalProxy {
                 writeResponse(socket, "502 Bad Gateway", "text/plain", "WebView fetch failed", null)
                 return
             }
-            writeManifest(socket, url, referer, origin, pk, mask, em, js, bodyBytes)
+            writeManifest(socket, url, referer, origin, pk, mask, em, js, bodyBytes, variant)
             return
         }
         val request = Request.Builder().url(url)
@@ -260,7 +264,7 @@ object StreamLocalProxy {
                 return
             }
             val bodyBytes = resp.body?.bytes() ?: ByteArray(0)
-            writeManifest(socket, url, referer, origin, pk, mask, em, js, bodyBytes)
+            writeManifest(socket, url, referer, origin, pk, mask, em, js, bodyBytes, variant)
         }
         return
         } catch (e: java.net.SocketTimeoutException) {
@@ -322,17 +326,46 @@ object StreamLocalProxy {
         em: Boolean,
         js: Boolean,
         rawBytes: ByteArray,
+        variant: Int? = null,
     ) {
         val raw = String(rawBytes, Charsets.UTF_8)
-        val bodyText = decryptPlaylistIfNeeded(raw, pk, em)
-        if (bodyText == null || !bodyText.trimStart().startsWith("#EXTM3U", ignoreCase = true)) {
+        val decrypted = decryptPlaylistIfNeeded(raw, pk, em)
+        if (decrypted == null || !decrypted.trimStart().startsWith("#EXTM3U", ignoreCase = true)) {
             Logger.log(Log.WARN, "StreamLocalProxy: manifest decrypt failed url=$url pk=${pk != null} em=$em size=${raw.length}")
             writeResponse(socket, "502 Bad Gateway", "text/plain", "Manifest decrypt failed", null)
             return
         }
+        val bodyText = if (variant != null) selectMasterVariant(decrypted, variant) ?: decrypted else decrypted
         val base = runCatching { URI(url) }.getOrNull()
         val rewritten = rewritePlaylist(bodyText, base, referer, origin, upstreamUrl = url, pkByteArray = pk, maskByteArray = mask, emFlag = em, jsFlag = js)
         writeResponse(socket, "200 OK", "application/vnd.apple.mpegurl", rewritten, rewritten.toByteArray().size.toLong())
+    }
+
+    private fun selectMasterVariant(master: String, wanted: Int): String? {
+        val selected = mutableListOf<String>()
+        var variantIndex = -1
+        var keepNextUri = false
+        for (line in master.lines()) {
+            val trimmed = line.trim()
+            when {
+                trimmed.startsWith("#EXT-X-STREAM-INF:", ignoreCase = true) -> {
+                    variantIndex++
+                    keepNextUri = variantIndex == wanted
+                    if (keepNextUri) selected += line
+                }
+                trimmed.equals("#EXTM3U", ignoreCase = true) -> selected += line
+                trimmed.startsWith("#EXT-X-I-FRAME-STREAM-INF", ignoreCase = true) -> {}
+                trimmed.startsWith("#") -> selected += line
+                trimmed.isEmpty() -> {}
+                keepNextUri -> {
+                    selected += line
+                    keepNextUri = false
+                }
+            }
+        }
+        return if (variantIndex >= wanted && selected.any { it.trim().startsWith("#EXT-X-STREAM-INF:", ignoreCase = true) }) {
+            selected.joinToString("\n")
+        } else null
     }
 
     private fun decryptPlaylistIfNeeded(raw: String, pk: ByteArray?, em: Boolean): String? {
@@ -449,6 +482,7 @@ object StreamLocalProxy {
         origin: String,
         mask: ByteArray?,
         js: Boolean,
+        subtitle: Boolean = false,
     ) {
         if (!isHostReachable(url)) {
             Logger.log(Log.WARN, "StreamLocalProxy: segment skip — host known-bad for $url")
@@ -462,13 +496,14 @@ object StreamLocalProxy {
                 writeResponse(socket, "502 Bad Gateway", "text/plain", "WebView fetch failed", null)
                 return
             }
-            val contentType = when {
+            val fallbackContentType = when {
                 url.endsWith(".ass", true) -> "text/x-ass"
                 url.endsWith(".srt", true) -> "application/x-subrip"
                 url.endsWith(".vtt", true) -> "text/vtt"
                 url.contains("/subtitles/", true) -> "text/vtt"
                 else -> "video/mp2t"
             }
+            val contentType = if (subtitle) sniffSubtitleContentType(bytes, fallbackContentType) else fallbackContentType
             writeResponse(socket, "200 OK", contentType, null, bytes.size.toLong())
             socket.getOutputStream().use { out -> out.write(bytes) }
             return
@@ -496,7 +531,7 @@ object StreamLocalProxy {
                 return
             }
 
-            val contentType = when {
+            val fallbackContentType = when {
                 url.endsWith(".ass", true) -> "text/x-ass"
                 url.endsWith(".srt", true) -> "application/x-subrip"
                 url.endsWith(".vtt", true) -> "text/vtt"
@@ -505,10 +540,11 @@ object StreamLocalProxy {
             }
 
             val upstream = resp.body?.byteStream() ?: return
-            val isText = contentType.startsWith("text/") || contentType.contains("subrip")
+            val isText = fallbackContentType.startsWith("text/") || fallbackContentType.contains("subrip")
             if (isText || mask == null) {
                 val bytes = upstream.readBytes()
-                if (mask == null && isText) {
+                val contentType = if (subtitle) sniffSubtitleContentType(bytes, fallbackContentType) else fallbackContentType
+                if (mask == null && subtitle) {
                     Logger.log(
                         "StreamLocalProxy: sub served ${bytes.size}B ct=$contentType head=" +
                             bytes.take(40).toByteArray().decodeToString(throwOnInvalidSequence = false).replace('\n', ' ')
@@ -537,7 +573,7 @@ object StreamLocalProxy {
             }
 
             val out = socket.getOutputStream()
-            writeHead(out, "200 OK", contentType, null, chunked = true)
+            writeHead(out, "200 OK", fallbackContentType, null, chunked = true)
             val xorSource = XorInputStream(upstream, head, got, headerSize, if (shouldXor) mask else null)
             streamChunked(out, xorSource)
         }
@@ -827,6 +863,16 @@ object StreamLocalProxy {
                 else ->
                     handler.postDelayed({ pollFetchResult(wv, handler, tries + 1, holder, latch) }, 100)
             }
+        }
+    }
+
+    private fun sniffSubtitleContentType(bytes: ByteArray, fallback: String): String {
+        val text = bytes.toString(Charsets.UTF_8).trimStart('\uFEFF').trimStart()
+        return when {
+            text.startsWith("WEBVTT", ignoreCase = true) -> "text/vtt"
+            text.startsWith("[Script Info]", ignoreCase = true) -> "text/x-ass"
+            text.contains("Dialogue:", ignoreCase = true) -> "text/x-ass"
+            else -> fallback
         }
     }
 }
