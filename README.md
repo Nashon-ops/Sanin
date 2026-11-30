@@ -17,6 +17,8 @@ Sanin is an open-source Android app for discovering, watching, and tracking anim
 
 Sanin builds on ideas and foundational work from [Dantotsu](https://github.com/itsmechinmoy/Dantotsu). Since then, it has undergone extensive independent development, with its own features, architecture, interface, playback experience, and dedicated TV-focused improvements.
 
+**Privacy Policy:** [Read Sanin's Privacy Policy](webpage/privacy.html).
+
 <p align="center"><img src="./github_assets/preview.gif" width="100%" alt="Sanin preview"></p>
 
 ## Description
@@ -134,6 +136,10 @@ Trailers, clips, posters, backdrops, and metadata may be provided by TMDB or oth
 For copyright concerns involving material directly maintained in the Sanin project, please report the matter through this GitHub repository. For material supplied by an external extension, website, or hosting provider, contact the relevant extension developer, website operator, or host.
 
 Users are responsible for ensuring that their use of Sanin and any third-party extensions complies with applicable laws and the terms of the services they use.
+
+## Privacy Policy
+
+Read the [Sanin Privacy Policy](https://github.com/Nashon-ops/Sanin/blob/main/webpage/privacy.html) for information about app data, connected accounts, third-party services, and privacy choices.
 
 ## Trakt notice
 

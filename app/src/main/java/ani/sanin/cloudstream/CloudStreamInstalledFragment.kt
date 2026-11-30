@@ -19,7 +19,10 @@ import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.ListAdapter
 import androidx.recyclerview.widget.RecyclerView
 import ani.sanin.R
+import ani.sanin.bridge.AnimeBridgeMenu
+import ani.sanin.bridge.AnimeBridgeStore
 import ani.sanin.databinding.FragmentExtensionsBinding
+import ani.sanin.parsers.AnimeSources
 import ani.sanin.databinding.ItemCsSourceInstalledBinding
 import ani.sanin.settings.SearchQueryHandler
 import ani.sanin.util.FocusEffectUtil
@@ -165,6 +168,7 @@ class CloudStreamInstalledFragment : Fragment(), SearchQueryHandler {
             }
             val result = runCatching { CsRepos.install(requireContext(), repoUrl, sourceAvailable) }
             if (result.isSuccess) {
+                AnimeSources.refreshPluginSources()
                 Toast.makeText(requireContext(), "${source.name} updated", Toast.LENGTH_SHORT).show()
                 load()
             } else {
@@ -188,6 +192,7 @@ class CloudStreamInstalledFragment : Fragment(), SearchQueryHandler {
             setMessage("Remove ${source.name} from installed extensions?")
             setPosButton("Remove") {
                 CsRepos.uninstall(requireContext(), source)
+                AnimeSources.refreshPluginSources()
                 Toast.makeText(requireContext(), "${source.name} removed", Toast.LENGTH_SHORT).show()
                 load()
             }
@@ -277,13 +282,23 @@ class CloudStreamInstalledFragment : Fragment(), SearchQueryHandler {
                 )
             }
 
-            holder.binding.deleteImageView.setOnClickListener { onDelete(source) }
-            holder.binding.settingsImageView.setOnClickListener { onSettings(source) }
+            holder.binding.overflowImageView.setOnClickListener { anchor ->
+                AnimeBridgeMenu.show(
+                    anchor = anchor,
+                    kind = AnimeBridgeStore.CLOUDSTREAM,
+                    id = source.id,
+                    name = source.name,
+                    settingsLabel = "Settings",
+                    onSettings = { onSettings(source) },
+                    deleteLabel = "Delete",
+                    onDelete = { onDelete(source) },
+                )
+            }
 
             val hasUpdate = item.hasUpdate
-            holder.binding.updateImageView.isVisible = hasUpdate
+            holder.binding.updateTextView.isVisible = hasUpdate
             if (hasUpdate) {
-                holder.binding.updateImageView.setOnClickListener { onUpdate(item) }
+                holder.binding.updateTextView.setOnClickListener { onUpdate(item) }
             }
 
             val isDragging = dragActivePosition == position
@@ -366,10 +381,9 @@ class CloudStreamInstalledFragment : Fragment(), SearchQueryHandler {
 
             FocusEffectUtil.applyFocusListener(holder.itemView)
             FocusEffectUtil.applyFocusListener(holder.binding.dragHandle)
-            FocusEffectUtil.applyFocusListener(holder.binding.settingsImageView)
-            FocusEffectUtil.applyFocusListener(holder.binding.deleteImageView)
+            FocusEffectUtil.applyFocusListener(holder.binding.overflowImageView)
             if (hasUpdate) {
-                FocusEffectUtil.applyFocusListener(holder.binding.updateImageView)
+                FocusEffectUtil.applyFocusListener(holder.binding.updateTextView)
             }
         }
 

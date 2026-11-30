@@ -1,5 +1,6 @@
 package ani.sanin.home
 
+import android.content.res.Configuration
 import android.graphics.drawable.Drawable
 import android.view.Gravity
 import android.view.KeyEvent
@@ -517,12 +518,26 @@ class BannerCarouselAdapter(
         if (!landscapeOverlay) {
             scrim.isVisible = false
             bottomGradient.isVisible = true
+            val compact = layoutRes == R.layout.item_banner_card
             val lp = content.layoutParams as FrameLayout.LayoutParams
             lp.width = FrameLayout.LayoutParams.MATCH_PARENT
-            lp.gravity = Gravity.BOTTOM
+            lp.height = if (compact) FrameLayout.LayoutParams.MATCH_PARENT else FrameLayout.LayoutParams.WRAP_CONTENT
+            lp.gravity = if (compact) Gravity.TOP else Gravity.BOTTOM
             content.layoutParams = lp
             val pad = (12 * density).toInt()
-            content.setPadding(pad, pad, pad, pad)
+            if (compact) {
+                content.gravity = Gravity.TOP
+                val portrait =
+                    holder.itemView.resources.configuration.orientation == Configuration.ORIENTATION_PORTRAIT
+                content.setPadding(
+                    pad,
+                    ((if (portrait) 92 else 50) * density).toInt(),
+                    pad,
+                    (2 * density).toInt(),
+                )
+            } else {
+                content.setPadding(pad, pad, pad, pad)
+            }
             holder.clearlogo.maxWidth = (160 * density).toInt()
             holder.clearlogo.maxHeight = (40 * density).toInt()
             return

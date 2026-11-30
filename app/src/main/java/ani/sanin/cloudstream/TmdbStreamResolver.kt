@@ -15,7 +15,13 @@ import ani.sanin.media.Selected
 import ani.sanin.media.anime.Anime
 import ani.sanin.media.anime.ExoplayerView
 import ani.sanin.media.anime.Episode
+import ani.sanin.parsers.Subtitle
+import ani.sanin.parsers.SubtitleType
 import ani.sanin.parsers.Video
+import ani.sanin.plugins.nuvio.NuvioRuntimeResult
+import ani.sanin.plugins.nuvio.NuvioScraper
+import ani.sanin.plugins.nuvio.NuvioSubtitleResult
+import ani.sanin.plugins.nuvio.runtime.NuvioRuntime
 import eu.kanade.tachiyomi.animesource.model.Track
 import ani.sanin.parsers.VideoContainer
 import ani.sanin.parsers.VideoExtractor
@@ -171,6 +177,8 @@ object TmdbStreamResolver {
             val externalUrl: String? = null,
             val details: String? = null,
             val rawDetails: String? = null,
+            val subtitles: List<NuvioSubtitleResult> = emptyList(),
+            val metadata: Map<String, String> = emptyMap(),
         )
 
         data class Success(val links: List<PlayableLink>, val matchName: String? = null) : StreamResult()
@@ -213,6 +221,95 @@ object TmdbStreamResolver {
             StreamResult.Success(links, detail.displayTitle)
         }
     }
+
+    suspend fun resolveNuvio(
+        context: Context,
+        scraper: NuvioScraper,
+        mediaType: String,
+        mediaId: Int,
+        season: Int?,
+        episodeNumber: Int?,
+    ): StreamResult {
+        if (!scraper.enabled || !scraper.supportsType(mediaType)) {
+            return StreamResult.Error("${scraper.name} does not support $mediaType")
+        }
+        Logger.log(
+            "NUVIO: resolve scraper='${scraper.name}' id='${scraper.id}' type=$mediaType " +
+                "tmdb=$mediaId S$season E$episodeNumber"
+        )
+        val normalizedType = if (mediaType.equals("tv", ignoreCase = true)) "tv" else "movie"
+        val results = NuvioRuntime.execute(scraper, mediaId.toString(), normalizedType, season, episodeNumber)
+        val links = results.mapNotNull { it.toPlayableLink() }
+        Logger.log(
+            "NUVIO: resolve result scraper='${scraper.name}' results=${results.size} playable=${links.size}"
+        )
+        return if (links.isEmpty()) {
+            StreamResult.Error("No playable streams found in ${scraper.name}")
+        } else {
+            StreamResult.Success(links, scraper.name)
+        }
+    }
+
+    private fun NuvioRuntimeResult.toPlayableLink(): StreamResult.PlayableLink? {
+        val url = this.url.trim()
+        if (!nuvioPlayableUrl(url)) return null
+        val metadata = buildMap {
+            this@toPlayableLink.quality?.takeIf { it.isNotBlank() }?.let { put("quality", it) }
+            this@toPlayableLink.size?.takeIf { it.isNotBlank() }?.let { put("size", it) }
+            this@toPlayableLink.language?.takeIf { it.isNotBlank() }?.let { put("language", it) }
+            this@toPlayableLink.provider?.takeIf { it.isNotBlank() }?.let { put("provider", it) }
+            this@toPlayableLink.type?.takeIf { it.isNotBlank() }?.let { put("type", it) }
+            this@toPlayableLink.seeders?.let { put("seeders", it.toString()) }
+            this@toPlayableLink.peers?.let { put("peers", it.toString()) }
+            this@toPlayableLink.infoHash?.takeIf { it.isNotBlank() }?.let { put("infoHash", it) }
+        }
+        val label = listOfNotNull(
+            this@toPlayableLink.name?.takeIf { it.isNotBlank() },
+            this@toPlayableLink.provider?.takeIf { it.isNotBlank() },
+            this@toPlayableLink.quality?.takeIf { it.isNotBlank() },
+            this@toPlayableLink.language?.takeIf { it.isNotBlank() },
+        ).distinct().joinToString(" · ").ifBlank { this@toPlayableLink.title.ifBlank { "Nuvio" } }
+        return StreamResult.PlayableLink(
+            label = label,
+            url = url,
+            headers = this@toPlayableLink.headers.orEmpty(),
+            host = nuvioHost(url),
+            details = metadata.entries.sortedBy { it.key }.joinToString(" · ") { "${it.key}=${it.value}" }
+                .ifBlank { null },
+            rawDetails = metadata["infoHash"],
+            subtitles = this@toPlayableLink.subtitles.orEmpty(),
+            metadata = metadata,
+        )
+    }
+
+    private fun nuvioPlayableUrl(url: String): Boolean {
+        val lower = url.lowercase()
+        if (lower.startsWith("magnet:") || lower.startsWith("torrent:") || lower.endsWith(".torrent")) {
+            return false
+        }
+        return lower.startsWith("http://") || lower.startsWith("https://") ||
+            lower.startsWith("data:") || lower.contains(".m3u8") || lower.contains(".mpd")
+    }
+
+    private fun nuvioHost(url: String): String = runCatching {
+        java.net.URI(url).host.orEmpty()
+    }.getOrDefault("")
+
+    private fun nuvioSubtitles(values: List<NuvioSubtitleResult>?): List<Subtitle> =
+        values.orEmpty().mapNotNull { value ->
+            val url = value.url.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            val type = when {
+                url.endsWith(".ass", ignoreCase = true) -> SubtitleType.ASS
+                url.endsWith(".srt", ignoreCase = true) -> SubtitleType.SRT
+                url.endsWith(".vtt", ignoreCase = true) -> SubtitleType.VTT
+                else -> SubtitleType.UNKNOWN
+            }
+            Subtitle(
+                language = value.name?.takeIf { it.isNotBlank() } ?: value.language,
+                file = FileUrl(url, value.headers.orEmpty()),
+                type = type,
+            )
+        }
 
     suspend fun resolveAuto(
         context: Context,
@@ -355,22 +452,7 @@ object TmdbStreamResolver {
         if (!ok || links.isEmpty()) {
             return StreamResult.Error("${api.name}: loadLinks ok=$ok links=${links.size}")
         }
-        val seen = HashSet<String>()
-        val playable = links.mapNotNull { link ->
-            val url = link.url
-            if (url.isBlank() || !seen.add(url)) return@mapNotNull null
-            val quality = Qualities.getStringByInt(link.quality).ifBlank { link.name }
-            val drmInfo = drmForLink(link)
-            StreamResult.PlayableLink(
-                label = quality,
-                url = url,
-                referer = link.referer.takeIf { it.isNotBlank() },
-                headers = link.headers,
-                drm = drmInfo,
-                audioTracks = link.audioTracks,
-                host = link.name,
-            )
-        }
+        val playable = extractorLinksToPlayableLinks(links)
         return StreamResult.Success(playable, load.name)
     }
 
@@ -495,22 +577,7 @@ object TmdbStreamResolver {
             return ApiResolve(emptyList(), "${api.name}: loadLinks ok=$ok links=${links.size}")
         }
 
-        val seen = HashSet<String>()
-        val playable = links.mapNotNull { link ->
-            val url = link.url
-            if (url.isBlank() || !seen.add(url)) return@mapNotNull null
-            val quality = Qualities.getStringByInt(link.quality).ifBlank { link.name }
-            val drmInfo = drmForLink(link)
-            StreamResult.PlayableLink(
-                label = quality,
-                url = url,
-                referer = link.referer.takeIf { it.isNotBlank() },
-                headers = link.headers,
-                drm = drmInfo,
-                audioTracks = link.audioTracks,
-                host = link.name,
-            )
-        }
+        val playable = extractorLinksToPlayableLinks(links)
         return ApiResolve(playable, "ok", match?.name)
     }
 
@@ -578,6 +645,7 @@ object TmdbStreamResolver {
         val load: LoadResponse? = null,
         val isLive: Boolean = load is LiveStreamLoadResponse,
         val stremioAddon: StremioAddon? = null,
+        val nuvioScraper: NuvioScraper? = null,
     )
 
     private val episodeShells = mutableMapOf<String, Map<String, Episode>>()
@@ -609,6 +677,35 @@ object TmdbStreamResolver {
 
     fun invalidateLinks(mediaId: Int, sourceName: String) {
         linksCache.keys.removeAll { it.startsWith("$mediaId|$sourceName|") }
+    }
+
+    fun extractorLinksToPlayableLinks(links: List<ExtractorLink>): List<StreamResult.PlayableLink> {
+        val seen = HashSet<String>()
+        return links.mapNotNull { link ->
+            val url = link.url
+            if (url.isBlank() || !seen.add(url)) return@mapNotNull null
+            val quality = Qualities.getStringByInt(link.quality).ifBlank { link.name }
+            val metadata = CsAnimeProtocol.decodeMap(link.extractorData).toMutableMap().apply {
+                if (!containsKey("quality")) put("quality", quality)
+                if (!containsKey("name") && link.name.isNotBlank()) put("name", link.name)
+                if (!containsKey("source") && link.source.isNotBlank()) put("source", link.source)
+                if (!containsKey("type")) put("type", link.type.name)
+            }
+            val details = metadata.entries.sortedBy { it.key }
+                .joinToString(" · ") { "${it.key}=${it.value}" }
+                .takeIf { it.isNotBlank() }
+            StreamResult.PlayableLink(
+                label = quality,
+                url = url,
+                referer = link.referer.takeIf { it.isNotBlank() },
+                headers = link.headers,
+                drm = drmForLink(link),
+                audioTracks = link.audioTracks,
+                host = link.name,
+                details = details,
+                metadata = metadata,
+            )
+        }
     }
 
     private fun qualityFromLabel(label: String): Int? =
@@ -712,14 +809,21 @@ object TmdbStreamResolver {
                     format = videoTypeFor(link.url),
                     file = FileUrl(link.url, headers),
                     drm = link.drm,
+                    extraNote = link.details,
                 )
                 val audioTracks = link.audioTracks.map { Track(url = it.url, lang = audioLanguage(it)) }
+                val subtitles = nuvioSubtitles(link.subtitles)
+                val serverData = buildMap {
+                    put("quality", name)
+                    link.details?.takeIf { it.isNotBlank() }?.let { put("details", it) }
+                }
                 object : VideoExtractor() {
-                    override val server = VideoServer(name, "", mapOf("quality" to name))
+                    override val server = VideoServer(name, "", serverData)
                     override suspend fun extract() =
-                        VideoContainer(videos = listOf(video), audioTracks = audioTracks)
+                        VideoContainer(videos = listOf(video), subtitles = subtitles, audioTracks = audioTracks)
                 }.apply {
                     videos = listOf(video)
+                    this.subtitles = subtitles
                     this.audioTracks = audioTracks
                 }
             }
@@ -743,6 +847,7 @@ object TmdbStreamResolver {
                         format = videoTypeFor(link.url),
                         file = FileUrl(link.url, headers),
                         drm = link.drm,
+                        extraNote = link.details,
                     )
                 }
                 val audioTracks = groupLinks.flatMap { link ->
@@ -750,14 +855,20 @@ object TmdbStreamResolver {
                 }
                 val qualityMeta = groupLinks.mapNotNull { qualityFromLabel(it.label) }
                     .distinct().sortedDescending().joinToString(" · ") { "${it}p" }
+                val detailsMeta = groupLinks.mapNotNull { it.details?.takeIf { text -> text.isNotBlank() } }
+                    .distinct().joinToString(" · ")
+                val subtitles = groupLinks.flatMap { nuvioSubtitles(it.subtitles) }
+                val serverData = buildMap {
+                    put("quality", qualityMeta.ifBlank { name })
+                    if (detailsMeta.isNotBlank()) put("details", detailsMeta)
+                }
                 object : VideoExtractor() {
-                    override val server = VideoServer(
-                        name, "", mapOf("quality" to qualityMeta.ifBlank { name })
-                    )
+                    override val server = VideoServer(name, "", serverData)
                     override suspend fun extract() =
-                        VideoContainer(videos = videos, audioTracks = audioTracks)
+                        VideoContainer(videos = videos, subtitles = subtitles, audioTracks = audioTracks)
                 }.apply {
                     this.videos = videos
+                    this.subtitles = subtitles
                     this.audioTracks = audioTracks
                 }
             }
@@ -851,21 +962,25 @@ object TmdbStreamResolver {
             val episodeNum = ep.extra?.get("episode")?.toIntOrNull()
             val cached = cachedLinks(session.mediaId, session.source.name, season, episodeNum)
             val stremioAddon = session.stremioAddon
-            val result = (cached
-                ?: if (stremioAddon != null) {
+            val nuvioScraper = session.nuvioScraper
+            val result = when {
+                nuvioScraper != null ->
+                    resolveNuvio(context, nuvioScraper, session.mediaType, session.mediaId, season, episodeNum)
+                        as? StreamResult.Success
+                cached != null -> cached
+                stremioAddon != null ->
                     (resolveStremio(stremioAddon, session.mediaType, session.mediaId, session.detail, season, episodeNum)
                         as? StreamResult.Success)
                         ?.also { cacheLinks(session.mediaId, session.source.name, season, episodeNum, it) }
-                } else if (session.load != null) {
+                session.load != null ->
                     (resolvePluginStreams(context, session.source, session.load, season, episodeNum)
                         as? StreamResult.Success)
-                        .also { if (it != null) cacheLinks(session.mediaId, session.source.name, season, episodeNum, it) }
-                } else {
+                        ?.also { cacheLinks(session.mediaId, session.source.name, season, episodeNum, it) }
+                else ->
                     (resolveStreams(context, session.source, session.detail, season, episodeNum)
                         as? StreamResult.Success)
-                        .also { if (it != null) cacheLinks(session.mediaId, session.source.name, season, episodeNum, it) }
-                })
-                ?: return@withContext false
+                        ?.also { cacheLinks(session.mediaId, session.source.name, season, episodeNum, it) }
+            } ?: return@withContext false
             val extractors = buildExtractors(result.links)
             if (extractors.isEmpty()) return@withContext false
             ep.extractors = extractors.toMutableList()
@@ -891,9 +1006,18 @@ object TmdbStreamResolver {
         episodesOverride: Map<String, Episode>? = null,
         load: LoadResponse? = null,
         stremioAddon: StremioAddon? = null,
+        nuvioScraper: NuvioScraper? = null,
     ): Boolean {
         val id = syntheticId(mediaId)
-        sessions[id] = SyntheticSession(mediaId, mediaType, d, source, load, stremioAddon = stremioAddon)
+        sessions[id] = SyntheticSession(
+            mediaId,
+            mediaType,
+            d,
+            source,
+            load,
+            stremioAddon = stremioAddon,
+            nuvioScraper = nuvioScraper,
+        )
         if (sessions.size > 24) {
             sessions.entries.take(sessions.size - 24).forEach { sessions.remove(it.key) }
         }

@@ -15,14 +15,17 @@ import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import ani.sanin.R
+import ani.sanin.bridge.AnimeBridgeServerMapper
 import ani.sanin.download.DownloadManager
 import ani.sanin.download.enqueue
 import ani.sanin.ui.GlassPill
+import ani.sanin.util.failedLabel
 import ani.sanin.util.FocusEffectUtil
 import ani.sanin.themes.ThemeManager
 import ani.sanin.databinding.ActivityTmdbServersBinding
 import ani.sanin.databinding.ItemTmdbServerRowBinding
 import ani.sanin.databinding.ItemTmdbStreamsGroupBinding
+import ani.sanin.databinding.ItemTmdbStreamsSubheadBinding
 import ani.sanin.databinding.ItemTmdbStreamsTextBinding
 import ani.sanin.getThemeColor
 import ani.sanin.loadImage
@@ -73,6 +76,7 @@ class AnimeServersActivity : AppCompatActivity() {
     private var prevEp: String? = null
     private var savedServerArg: String? = null
     private var sources: WatchSources = AnimeSources
+    private var loadedEpisodesSource: Int? = null
 
     private sealed class Row {
         data class Head(val group: Group) : Row()
@@ -84,6 +88,12 @@ class AnimeServersActivity : AppCompatActivity() {
             val isFirst: Boolean,
             val isLast: Boolean,
             val server: VideoServer? = null,
+        ) : Row()
+        data class Subhead(val text: String) : Row()
+        data class Info(
+            val label: String,
+            val details: String?,
+            val externalUrl: String?,
         ) : Row()
         data class Text(val text: String) : Row()
     }
@@ -173,6 +183,7 @@ class AnimeServersActivity : AppCompatActivity() {
         launchFlag = intent.getBooleanExtra(ARG_LAUNCH, true)
         prevEp = intent.getStringExtra(ARG_PREV)
         savedServerArg = intent.getStringExtra(ARG_SERVER)
+        AnimeSources.refreshIfBridgeChanged()
         sources = if (media?.isAdult == true) HAnimeSources else AnimeSources
         downloadMode = intent.getBooleanExtra(ARG_IS_DOWNLOAD, false)
 
@@ -186,6 +197,7 @@ class AnimeServersActivity : AppCompatActivity() {
             finish()
             return
         }
+        loadedEpisodesSource = media?.selected?.sourceIndex
 
         serversBinding = ActivityTmdbServersBinding.inflate(layoutInflater)
         setContentView(serversBinding.root)
@@ -528,7 +540,7 @@ class AnimeServersActivity : AppCompatActivity() {
             chip.isChecked = index == selectedIndex
             chip.text = when (val state = group.state) {
                 is GroupState.Loading -> "${group.name} ·"
-                is GroupState.Failed -> "${group.name} (failed)"
+                is GroupState.Failed -> failedLabel(group.name)
                 is GroupState.Ready ->
                     if (state.servers.isEmpty()) "${group.name} (empty)" else group.name
             }
@@ -568,6 +580,8 @@ class AnimeServersActivity : AppCompatActivity() {
         is Row.Head -> "h:${row.group.index}"
         is Row.Server -> "s:${row.group.index}:${row.server.name}"
         is Row.Video -> "v:${row.group.index}:${row.extractor.server.name}:${row.videoIdx}"
+        is Row.Subhead -> null
+        is Row.Info -> "i:${row.label}:${row.externalUrl}"
         is Row.Text -> null
     }
 
@@ -604,42 +618,93 @@ class AnimeServersActivity : AppCompatActivity() {
                 is GroupState.Ready -> {
                     if (state.servers.isEmpty()) {
                         rows.add(Row.Text("Nothing found in ${group.name}"))
-                    } else if (PrefManager.getVal<Boolean>(PrefName.GroupServersByHostAndLanguageTags)) {
-                        state.servers.forEach { server ->
-                            val ex = group.extractors.firstOrNull { it.server.name == server.name }
-                            val hasVideos = ex?.videos?.isNotEmpty() == true
-                            if (group.extractionDone && !hasVideos) {
-                                return@forEach
-                            }
-                            rows.add(Row.Server(group, server))
-                            if (hasVideos) {
+                    } else {
+                        val infos = state.servers.filter { AnimeBridgeServerMapper.isInfo(it) }
+                        val playables = state.servers.filterNot { AnimeBridgeServerMapper.isInfo(it) }
+                        infos.forEach { server ->
+                            rows.add(
+                                Row.Info(
+                                    label = AnimeBridgeServerMapper.label(server) ?: server.name,
+                                    details = AnimeBridgeServerMapper.details(server),
+                                    externalUrl = AnimeBridgeServerMapper.externalUrl(server),
+                                )
+                            )
+                        }
+                        if (playables.isEmpty()) {
+                            if (infos.isEmpty()) rows.add(Row.Text("Nothing found in ${group.name}"))
+                        } else if (playables.any { AnimeBridgeServerMapper.isStream(it) }) {
+                            fun addStream(server: VideoServer) {
+                                val ex = group.extractors.firstOrNull { it.server.name == server.name }
+                                    ?: return
+                                if (group.extractionDone && ex.videos.isEmpty()) return
                                 ex.videos.forEachIndexed { idx, _ ->
                                     rows.add(
                                         Row.Video(
                                             group, ex, idx,
                                             isFirst = idx == 0,
                                             isLast = idx == ex.videos.lastIndex,
+                                            server = server,
                                         )
                                     )
                                 }
                             }
-                        }
-                    } else {
-                        state.servers.forEach { server ->
-                            val ex = group.extractors.firstOrNull { it.server.name == server.name }
-                                ?: return@forEach
-                            if (group.extractionDone && ex.videos.isEmpty()) {
-                                return@forEach
+                            val grouping = PrefManager.getVal<Boolean>(
+                                PrefName.GroupServersByHostAndLanguageTags
+                            ) && playables.size > 1
+                            val byHost = if (grouping) {
+                                playables.groupBy { server ->
+                                    AnimeBridgeServerMapper.streamHost(server)
+                                        ?: AnimeBridgeServerMapper.label(server)
+                                        ?: server.name
+                                }
+                            } else null
+                            if (byHost != null && byHost.size > 1) {
+                                byHost.forEach { (host, servers) ->
+                                    val start = rows.size
+                                    servers.forEach { addStream(it) }
+                                    if (rows.size > start) rows.add(start, Row.Subhead(host))
+                                }
+                            } else {
+                                playables.forEach { addStream(it) }
                             }
-                            ex.videos.forEachIndexed { idx, _ ->
-                                rows.add(
-                                    Row.Video(
-                                        group, ex, idx,
-                                        isFirst = idx == 0,
-                                        isLast = idx == ex.videos.lastIndex,
-                                        server = server,
+                        } else if (PrefManager.getVal<Boolean>(PrefName.GroupServersByHostAndLanguageTags)) {
+                            playables.forEach { server ->
+                                val ex = group.extractors.firstOrNull { it.server.name == server.name }
+                                val hasVideos = ex?.videos?.isNotEmpty() == true
+                                if (group.extractionDone && !hasVideos) {
+                                    return@forEach
+                                }
+                                rows.add(Row.Server(group, server))
+                                if (hasVideos) {
+                                    ex.videos.forEachIndexed { idx, _ ->
+                                        rows.add(
+                                            Row.Video(
+                                                group, ex, idx,
+                                                isFirst = idx == 0,
+                                                isLast = idx == ex.videos.lastIndex,
+                                                server = server,
+                                            )
+                                        )
+                                    }
+                                }
+                            }
+                        } else {
+                            playables.forEach { server ->
+                                val ex = group.extractors.firstOrNull { it.server.name == server.name }
+                                    ?: return@forEach
+                                if (group.extractionDone && ex.videos.isEmpty()) {
+                                    return@forEach
+                                }
+                                ex.videos.forEachIndexed { idx, _ ->
+                                    rows.add(
+                                        Row.Video(
+                                            group, ex, idx,
+                                            isFirst = idx == 0,
+                                            isLast = idx == ex.videos.lastIndex,
+                                            server = server,
+                                        )
                                     )
-                                )
+                                }
                             }
                         }
                     }
@@ -655,6 +720,22 @@ class AnimeServersActivity : AppCompatActivity() {
 
     private val serverAudioRx = Regex("\\b(sub|dub|softsub|hardsub)\\b", RegexOption.IGNORE_CASE)
     private val serverQualityRx = Regex("\\b(\\d{3,4}\\s*p|auto|unknown)\\b", RegexOption.IGNORE_CASE)
+
+    private fun splitStreamLabel(label: String): Pair<String, String?> {
+        val idx = label.indexOf(" · ")
+        return if (idx > 0) label.substring(0, idx) to label.substring(idx + 3)
+        else label to null
+    }
+
+    private fun multiLineNote(text: String?): String? {
+        val cleaned = text?.replace('\u200b', ' ')?.trim().takeUnless { it.isNullOrEmpty() }
+            ?: return null
+        val lines = cleaned.split(Regex("\n|\\s*[·•|]\\s*"))
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+        return if (lines.isEmpty()) null else lines.joinToString("\n")
+    }
 
 
     private fun splitServerTitle(name: String): Triple<String, String?, String?> {
@@ -681,27 +762,29 @@ class AnimeServersActivity : AppCompatActivity() {
 
     private suspend fun resolveAll() {
         val mode = PrefManager.getVal<Int>(PrefName.TmdbServersLoadMode)
-        val targets = if (mode == 1) {
-            listOf(selectedIndex)
-        } else {
-            groups.indices.sortedBy { if (it == selectedIndex) 0 else 1 }
-        }
         if (mode == 1) {
             groups.forEachIndexed { i, g ->
-                if (i != selectedIndex) {
-                    groupJobs.remove(i)?.cancel()
-                    markLoading(g)
+                if (i != selectedIndex && g.state !is GroupState.Ready) {
+                    groupJobs.remove(g.index)?.cancel()
                 }
             }
-            if (groups.getOrNull(selectedIndex)?.state is GroupState.Failed) {
-                groups.getOrNull(selectedIndex)?.let { markLoading(it) }
+            val selected = groups.getOrNull(selectedIndex)
+            if (selected != null && selected.state !is GroupState.Ready &&
+                groupJobs[selected.index]?.isActive != true
+            ) {
+                launchGroupResolution(selected)
             }
-            renderChipStates()
-            refreshRows()
+            Logger.log("ANIME_SERVERS: resolveAll mode=1 target=$selectedIndex")
+            return
         }
-        Logger.log("ANIME_SERVERS: resolveAll mode=$mode targets=$targets")
-        targets.forEach { launchGroupResolution(it) }
-        groupJobs.values.toList().forEach { it.join() }
+        val targets = groups.indices
+            .sortedBy { if (it == selectedIndex) 0 else 1 }
+            .filter {
+                groups[it].state !is GroupState.Ready &&
+                    groupJobs[groups[it].index]?.isActive != true
+            }
+        Logger.log("ANIME_SERVERS: resolveAll mode=0 targets=$targets")
+        targets.forEach { launchGroupResolution(groups[it]) }
     }
 
     private fun markLoading(group: Group) {
@@ -729,103 +812,130 @@ class AnimeServersActivity : AppCompatActivity() {
             .show()
     }
 
-    private fun launchGroupResolution(index: Int) {
-        val group = groups.getOrNull(index) ?: return
-        groupJobs.remove(index)?.cancel()
-        groupJobs[index] = lifecycleScope.launch(Dispatchers.IO) {
+    private fun launchGroupResolution(group: Group) {
+        if (group.state is GroupState.Ready) return
+        groupJobs.remove(group.index)?.cancel()
+        markLoading(group)
+        renderChipStates()
+        if (groups.getOrNull(selectedIndex) === group) refreshRows()
+        groupJobs[group.index] = lifecycleScope.launch(Dispatchers.IO) {
             resolveGroup(group)
         }
     }
 
     private suspend fun resolveGroup(group: Group) {
         val m = media ?: return
-        synchronized(group.extractorLock) { group.extractors.clear() }
-        val ep = m.anime?.episodes?.getEpisode(epKey)
-        try {
-            val target: Episode = if (
-                group.index == (m.selected?.sourceIndex ?: -1) &&
-                ep?.link != null && ep.sEpisode != null
-            ) {
-                ep
-            } else {
-                val map = withTimeoutOrNull(45_000) {
-                    sources.loadEpisodesFromMedia(group.index, m)
-                }.orEmpty()
-                val num = ep?.number?.toFloatOrNull()
-                map.entries.firstOrNull { it.key.toFloatOrNull() == num }?.value
-                    ?: map.entries.firstOrNull { it.key.equals(epKey, true) }?.value
-                    ?: throw Exception("Episode not found in ${group.name}")
-            }
-            group.episode = target
-            val preferDub = m.selected?.preferDub
-                ?: PrefManager.getVal(PrefName.PreferDub)
-            if (group.index != (m.selected?.sourceIndex ?: -1) &&
-                group.parser.isDubAvailableSeparately()
-            ) {
-                Logger.log("ANIME_SERVERS: '${group.name}' dub=$preferDub applied to parser")
-                group.parser.selectDub = preferDub
-            }
-            val servers = withTimeoutOrNull(60_000) {
-                target.link?.let { link ->
-                    target.sEpisode?.let { sEp ->
-                        group.parser.loadVideoServers(link, target.extra, sEp)
-                    }
-                }
-            }.orEmpty()
-            group.state = GroupState.Ready(servers)
-            group.extractionDone = false
-            Logger.log("ANIME_SERVERS: '${group.name}' ok ${servers.size} servers")
-            seedRailCache(group, done = false)
-            onResolved(group, refreshRows = false)
-            if (servers.isNotEmpty()) {
-                val link = target.link
-                val sEp = target.sEpisode
-                if (link != null && sEp != null) {
-                    runCatching {
-                        group.parser.loadByVideoServers(link, target.extra, sEp, { extractor ->
-                            synchronized(group.extractorLock) { group.extractors.add(extractor) }
-                            Logger.log(
-                                "ANIME_SERVERS: '${group.name}' extractor '${extractor.server.name}' " +
-                                    "${extractor.videos.size} videos"
-                            )
-                            seedRailCache(group, done = false)
-                            runOnUiThread {
-                                if (isFinishing || isDestroyed) return@runOnUiThread
-                                maybeAutoPlay(group, extractor)
-                                maybeAutoSelect(group, extractor)
-                                if (groups.getOrNull(selectedIndex) === group) scheduleRowsRefresh()
-                            }
-                        }, servers)
-                    }.onFailure {
-                        Logger.log(android.util.Log.ERROR, "ANIME_SERVERS: '${group.name}' extractor load failed: ${it.message}")
-                    }
-                }
-            }
-            group.extractionDone = true
-            seedRailCache(group, done = true)
-            runOnUiThread {
-                if (isFinishing || isDestroyed) return@runOnUiThread
-                if (groups.getOrNull(selectedIndex) === group) scheduleRowsRefresh()
-                if (pendingAutoPlay && group.index == (m.selected?.sourceIndex ?: -1)) {
-                    pendingAutoPlay = false
-                    m.selected?.server = null
-                    model.saveSelected(m.id, m.selected!!)
-                    snackString("Saved server unavailable, pick another")
-                }
-                maybeAutoSelectFinalize()
-            }
-        } catch (e: Exception) {
-            if (e is kotlinx.coroutines.CancellationException) {
-                seedRailCache(group, done = true)
+        var attempt = 0
+        while (true) {
+            val error = try {
+                resolveGroupOnce(group, m)
+                null
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                seedRailCache(group, done = group.extractionDone)
                 throw e
+            } catch (e: Exception) {
+                e
             }
-            Logger.log(android.util.Log.ERROR, "ANIME_SERVERS: '${group.name}' failed: ${e.message}")
-            group.state = GroupState.Failed(e.message ?: "Failed")
+            if (error == null) break
+            if (attempt == 0) {
+                attempt++
+                Logger.log(
+                    android.util.Log.WARN,
+                    "ANIME_SERVERS: '${group.name}' failed (${error.message}); retrying once"
+                )
+                group.episode = null
+                group.extractionDone = false
+                synchronized(group.extractorLock) { group.extractors.clear() }
+                markLoading(group)
+                onResolved(group, refreshRows = true)
+                delay(500)
+                continue
+            }
+            Logger.log(android.util.Log.ERROR, "ANIME_SERVERS: '${group.name}' failed: ${error.message}")
+            group.state = GroupState.Failed(error.message ?: "Failed")
             m.anime?.selectedEpisode?.let { key ->
-                AnimeRailCache.fail(AnimeRailCache.key(m.id, key, group.index), e.message ?: "Failed")
+                AnimeRailCache.fail(AnimeRailCache.key(m.id, key, group.index), error.message ?: "Failed")
             }
+            break
         }
         onResolved(group)
+    }
+
+    private suspend fun resolveGroupOnce(group: Group, m: Media) {
+        synchronized(group.extractorLock) { group.extractors.clear() }
+        val ep = m.anime?.episodes?.getEpisode(epKey)
+        val target: Episode = if (
+            group.index == (loadedEpisodesSource ?: -1) &&
+            ep?.link != null && ep.sEpisode != null
+        ) {
+            ep
+        } else {
+            val map = withTimeoutOrNull(45_000) {
+                sources.loadEpisodesFromMedia(group.index, m)
+            }.orEmpty()
+            val num = ep?.number?.toFloatOrNull()
+            map.entries.firstOrNull { it.key.toFloatOrNull() == num }?.value
+                ?: map.entries.firstOrNull { it.key.equals(epKey, true) }?.value
+                ?: throw Exception("Episode not found in ${group.name}")
+        }
+        group.episode = target
+        val preferDub = m.selected?.preferDub
+            ?: PrefManager.getVal(PrefName.PreferDub)
+        if (group.parser.isDubAvailableSeparately()) {
+            Logger.log("ANIME_SERVERS: '${group.name}' dub=$preferDub applied to parser")
+            group.parser.selectDub = preferDub
+        }
+        val servers = withTimeoutOrNull(60_000) {
+            target.link?.let { link ->
+                target.sEpisode?.let { sEp ->
+                    group.parser.loadVideoServers(link, target.extra, sEp)
+                }
+            }
+        }.orEmpty()
+        group.state = GroupState.Ready(servers)
+        group.extractionDone = false
+        Logger.log("ANIME_SERVERS: '${group.name}' ok ${servers.size} servers")
+        seedRailCache(group, done = false)
+        onResolved(group, refreshRows = false)
+        if (servers.isNotEmpty()) {
+            val link = target.link
+            val sEp = target.sEpisode
+            if (link != null && sEp != null) {
+                try {
+                    group.parser.loadByVideoServers(link, target.extra, sEp, { extractor ->
+                        synchronized(group.extractorLock) { group.extractors.add(extractor) }
+                        Logger.log(
+                            "ANIME_SERVERS: '${group.name}' extractor '${extractor.server.name}' " +
+                                "${extractor.videos.size} videos"
+                        )
+                        seedRailCache(group, done = false)
+                        runOnUiThread {
+                            if (isFinishing || isDestroyed) return@runOnUiThread
+                            maybeAutoPlay(group, extractor)
+                            maybeAutoSelect(group, extractor)
+                            if (groups.getOrNull(selectedIndex) === group) scheduleRowsRefresh()
+                        }
+                    }, servers)
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Logger.log(android.util.Log.ERROR, "ANIME_SERVERS: '${group.name}' extractor load failed: ${e.message}")
+                }
+            }
+        }
+        group.extractionDone = true
+        seedRailCache(group, done = true)
+        runOnUiThread {
+            if (isFinishing || isDestroyed) return@runOnUiThread
+            if (groups.getOrNull(selectedIndex) === group) scheduleRowsRefresh()
+            if (pendingAutoPlay && group.index == (m.selected?.sourceIndex ?: -1)) {
+                pendingAutoPlay = false
+                m.selected?.server = null
+                model.saveSelected(m.id, m.selected!!)
+                snackString("Saved server unavailable, pick another")
+            }
+            maybeAutoSelectFinalize()
+        }
     }
 
     private fun seedRailCache(group: Group, done: Boolean) {
@@ -1122,18 +1232,18 @@ class AnimeServersActivity : AppCompatActivity() {
         }
         renderChipStates()
         refreshRows()
-        if (PrefManager.getVal<Int>(PrefName.TmdbServersLoadMode) == 1 && changed) {
-            groups.forEachIndexed { i, g ->
-                if (i != index) {
-                    groupJobs.remove(i)?.cancel()
-                    markLoading(g)
+        if (PrefManager.getVal<Int>(PrefName.TmdbServersLoadMode) == 1) {
+            if (changed) {
+                groups.forEachIndexed { i, g ->
+                    if (i != index && g.state !is GroupState.Ready) {
+                        groupJobs.remove(g.index)?.cancel()
+                    }
                 }
             }
-            if (groups[index].state is GroupState.Failed) markLoading(groups[index])
-            renderChipStates()
-            launchGroupResolution(index)
-        } else if (PrefManager.getVal<Int>(PrefName.TmdbServersLoadMode) == 1) {
-            if (groups[index].state is GroupState.Loading) launchGroupResolution(index)
+            val group = groups[index]
+            if (group.state !is GroupState.Ready && groupJobs[group.index]?.isActive != true) {
+                launchGroupResolution(group)
+            }
         }
     }
 
@@ -1153,8 +1263,8 @@ class AnimeServersActivity : AppCompatActivity() {
         Logger.log("ANIME_SERVERS: refresh group '${group.name}'")
         markLoading(group)
         renderChipStates()
-        if (selectedIndex == index) refreshRows()
-        lifecycleScope.launch { launchGroupResolution(index) }
+        if (groups.getOrNull(selectedIndex) === group) refreshRows()
+        lifecycleScope.launch { launchGroupResolution(group) }
     }
 
 
@@ -1238,6 +1348,8 @@ class AnimeServersActivity : AppCompatActivity() {
             is Row.Head -> 0
             is Row.Server -> 1
             is Row.Video -> 1
+            is Row.Info -> 1
+            is Row.Subhead -> 3
             is Row.Text -> 2
         }
 
@@ -1249,6 +1361,7 @@ class AnimeServersActivity : AppCompatActivity() {
             return when (viewType) {
                 0 -> HeadVH(ItemTmdbStreamsGroupBinding.inflate(inf, parent, false))
                 1 -> ItemVH(ItemTmdbServerRowBinding.inflate(inf, parent, false))
+                3 -> SubheadVH(ItemTmdbStreamsSubheadBinding.inflate(inf, parent, false))
                 else -> TextVH(ItemTmdbStreamsTextBinding.inflate(inf, parent, false))
             }
         }
@@ -1291,6 +1404,7 @@ class AnimeServersActivity : AppCompatActivity() {
 
         private fun isFocusableRow(row: Row): Boolean = when (row) {
             is Row.Head, is Row.Video -> true
+            is Row.Info -> row.externalUrl != null
             else -> false
         }
 
@@ -1327,6 +1441,8 @@ class AnimeServersActivity : AppCompatActivity() {
                     row.group, row.extractor, row.videoIdx,
                     row.isFirst, row.isLast, row.server,
                 )
+                is Row.Info -> (holder as ItemVH).bindInfo(row)
+                is Row.Subhead -> (holder as SubheadVH).bind(row.text)
                 is Row.Text -> (holder as TextVH).bind(row.text)
             }
         }
@@ -1411,8 +1527,9 @@ class AnimeServersActivity : AppCompatActivity() {
 
             fun bindServer(group: Group, server: VideoServer, isFirstServer: Boolean) {
                 binding.root.background = null
+                val bridgeName = AnimeBridgeServerMapper.displayName(server)
                 val (cleanName, _, parsedAudio) = splitServerTitle(server.name)
-                binding.urlQuality.text = cleanName.ifBlank { server.name }
+                binding.urlQuality.text = bridgeName ?: cleanName.ifBlank { server.name }
                 binding.urlQuality.textSize = 14f
                 binding.urlQuality.alpha = 0.6f
                 binding.urlQuality.setTextColor(
@@ -1420,7 +1537,7 @@ class AnimeServersActivity : AppCompatActivity() {
                         com.google.android.material.R.attr.colorOnSurface
                     )
                 )
-                val audio = parsedAudio?.uppercase()
+                val audio = if (bridgeName != null) null else parsedAudio?.uppercase()
                     ?: server.extraData?.get("audio")?.takeIf { it.isNotBlank() }?.uppercase()
                 binding.urlNote.isVisible = false
                 binding.urlAudio.isVisible = false
@@ -1452,8 +1569,12 @@ class AnimeServersActivity : AppCompatActivity() {
                     bottomRounded = isLast,
                     showTopRim = isFirst,
                 )
-                binding.urlQuality.text =
-                    video?.quality?.takeIf { it > 0 }?.let { "${it}p" } ?: "Auto"
+                val bridgeStream = server?.takeIf { AnimeBridgeServerMapper.isStream(it) }
+                val bridgeLabel = bridgeStream?.let { AnimeBridgeServerMapper.label(it) }
+                val (bridgeTitle, bridgeHint) = bridgeLabel?.let { splitStreamLabel(it) }
+                    ?: (null to null)
+                binding.urlQuality.text = bridgeTitle
+                    ?: video?.quality?.takeIf { it > 0 }?.let { "${it}p" } ?: "Auto"
                 binding.urlQuality.textSize = 15f
                 binding.urlQuality.alpha = 1f
                 binding.urlQuality.setTextColor(
@@ -1461,21 +1582,32 @@ class AnimeServersActivity : AppCompatActivity() {
                         com.google.android.material.R.attr.colorSecondary
                     )
                 )
-                val note = listOfNotNull(
-                    when (video?.format) {
-                        VideoType.M3U8 -> "M3U8"
-                        VideoType.DASH -> "DASH"
-                        else -> null
-                    },
-                    video?.extraNote?.takeIf { it.isNotBlank() },
-                ).joinToString(" · ")
+                val format = when (video?.format) {
+                    VideoType.M3U8 -> "M3U8"
+                    VideoType.DASH -> "DASH"
+                    else -> null
+                }
+                val note = if (bridgeStream != null) {
+                    val detail = AnimeBridgeServerMapper.details(bridgeStream)
+                        ?.let { multiLineNote(it) }
+                        ?: bridgeHint
+                    listOfNotNull(
+                        AnimeBridgeServerMapper.streamHost(bridgeStream),
+                        detail,
+                    ).joinToString("\n")
+                } else {
+                    listOfNotNull(
+                        format,
+                        video?.extraNote?.takeIf { it.isNotBlank() },
+                    ).joinToString(" · ")
+                }
                 if (note.isBlank()) {
                     binding.urlNote.isVisible = false
                 } else {
                     binding.urlNote.text = note
                     binding.urlNote.isVisible = true
                 }
-                val audio = if (server != null) {
+                val audio = if (server != null && !AnimeBridgeServerMapper.isStream(server)) {
                     (splitServerTitle(server.name).third?.uppercase())
                         ?: server.extraData?.get("audio")?.takeIf { it.isNotBlank() }?.uppercase()
                 } else null
@@ -1507,6 +1639,60 @@ class AnimeServersActivity : AppCompatActivity() {
                     0,
                 )
             }
+
+            fun bindInfo(row: Row.Info) {
+                GlassPill.applyServerRowCard(binding.root, cornerRadiusDp = 14f, showTopRim = true)
+                binding.urlQuality.text = row.label
+                binding.urlQuality.textSize = 15f
+                binding.urlQuality.alpha = 1f
+                binding.urlQuality.setTextColor(
+                    binding.root.context.getThemeColor(
+                        com.google.android.material.R.attr.colorSecondary
+                    )
+                )
+                val note = multiLineNote(row.details)
+                if (note.isNullOrBlank()) {
+                    binding.urlNote.isVisible = false
+                } else {
+                    binding.urlNote.text = note
+                    binding.urlNote.isVisible = true
+                }
+                binding.urlAudio.isVisible = false
+                binding.urlTag.isVisible = false
+                binding.urlSize.isVisible = false
+                binding.urlSub.isVisible = false
+                binding.urlDownload.isVisible = false
+                val url = row.externalUrl
+                if (url != null) {
+                    binding.root.setOnClickListener {
+                        runCatching {
+                            startActivity(
+                                Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url))
+                            )
+                        }
+                    }
+                    itemView.isFocusable = true
+                    itemView.isClickable = true
+                } else {
+                    binding.root.setOnClickListener(null)
+                    itemView.isFocusable = false
+                    itemView.isClickable = false
+                }
+                setRowMargins(12, 4)
+            }
+        }
+
+        private inner class SubheadVH(val binding: ItemTmdbStreamsSubheadBinding) :
+            RecyclerView.ViewHolder(binding.root) {
+
+            init {
+                itemView.isFocusable = false
+                itemView.isClickable = false
+            }
+
+            fun bind(text: String) {
+                binding.tmdbStreamsSubHead.text = text
+            }
         }
 
         private inner class TextVH(val binding: ItemTmdbStreamsTextBinding) :
@@ -1523,8 +1709,15 @@ class AnimeServersActivity : AppCompatActivity() {
         }
     }
 
-    private fun stateSummary(state: GroupState.Ready): String =
-        if (state.servers.isEmpty()) "Empty" else "${state.servers.size} servers"
+    private fun stateSummary(state: GroupState.Ready): String {
+        if (state.servers.isEmpty()) return "Empty"
+        val infos = state.servers.count { AnimeBridgeServerMapper.isInfo(it) }
+        val links = state.servers.size - infos
+        return buildList {
+            if (links > 0) add("$links servers")
+            if (infos > 0) add("$infos info")
+        }.joinToString(" · ")
+    }
 
     private fun sizeLabel(sizeMb: Double): String =
         if (sizeMb >= 1024) {

@@ -15,9 +15,11 @@ import androidx.recyclerview.widget.RecyclerView
 import ani.sanin.R
 import ani.sanin.databinding.ItemRepoCardBinding
 import ani.sanin.getThemeColor
+import ani.sanin.others.svg.SvgImageLoader
 import ani.sanin.ui.GlassPill
 import ani.sanin.settings.saving.PrefManager
 import ani.sanin.settings.saving.PrefName
+import ani.sanin.util.Logger
 import com.bumptech.glide.Glide
 import com.bumptech.glide.request.target.CustomTarget
 import com.bumptech.glide.request.transition.Transition
@@ -34,6 +36,7 @@ data class RepoUi(
     val scopeLabel: String = "languages",
     val description: String? = null,
     val watermarkRes: Int? = null,
+    val watermarkUrl: String? = null,
     val watermarkLeft: Boolean = false,
     val hideCount: Boolean = false,
     val showInfoButton: Boolean = false,
@@ -108,7 +111,16 @@ class RepoCardAdapter(
             holder.binding.repoCount.visibility = View.VISIBLE
             holder.binding.repoCount.text = item.countText ?: "${item.count} $countLabel"
         }
-        holder.binding.repoWatermark.setImageResource(item.watermarkRes ?: R.drawable.ic_github)
+        if (item.watermarkUrl.isNullOrBlank()) {
+            holder.binding.repoWatermark.setImageResource(item.watermarkRes ?: R.drawable.ic_github)
+        } else {
+            SvgImageLoader.load(
+                holder.binding.repoWatermark,
+                item.watermarkUrl,
+                item.watermarkRes ?: R.drawable.ic_extension,
+                item.watermarkRes ?: R.drawable.ic_extension,
+            )
+        }
         (holder.binding.repoWatermark.layoutParams as android.widget.FrameLayout.LayoutParams).let { lp ->
             if (item.watermarkLeft) {
                 lp.gravity = android.view.Gravity.CENTER_VERTICAL or android.view.Gravity.START
@@ -238,34 +250,12 @@ class RepoCardAdapter(
                 styleBrowse(hasFocus)
             }
 
-            setOnKeyListener { _, keyCode, event ->
-                if (event.action != KeyEvent.ACTION_DOWN) {
-                    false
-                } else {
-                    when (keyCode) {
-                        KeyEvent.KEYCODE_DPAD_DOWN -> moveBrowseFocus(holder, 1)
-                        KeyEvent.KEYCODE_DPAD_UP -> moveBrowseFocus(holder, -1)
-                        else -> false
-                    }
-                }
-            }
         }
 
         with(holder.binding.repoInfoButton) {
             visibility = if (item.showInfoButton) View.VISIBLE else View.GONE
             contentDescription = "Info ${item.name}"
             setOnClickListener { onLongClick(item) }
-            setOnKeyListener { _, keyCode, event ->
-                if (event.action != KeyEvent.ACTION_DOWN) {
-                    false
-                } else {
-                    when (keyCode) {
-                        KeyEvent.KEYCODE_DPAD_DOWN -> moveBrowseFocus(holder, 1) { it.binding.repoInfoButton }
-                        KeyEvent.KEYCODE_DPAD_UP -> moveBrowseFocus(holder, -1) { it.binding.repoInfoButton }
-                        else -> false
-                    }
-                }
-            }
         }
 
         holder.binding.repoCardRoot.alpha = if (item.enabled) 1f else 0.45f
@@ -276,17 +266,6 @@ class RepoCardAdapter(
             jumpDrawablesToCurrentState()
             contentDescription = if (item.enabled) "Disable ${item.name}" else "Enable ${item.name}"
             setOnClickListener { onToggle?.invoke(item, !item.enabled) }
-            setOnKeyListener { _, keyCode, event ->
-                if (event.action != KeyEvent.ACTION_DOWN) {
-                    false
-                } else {
-                    when (keyCode) {
-                        KeyEvent.KEYCODE_DPAD_DOWN -> moveBrowseFocus(holder, 1) { it.binding.repoEnableToggle }
-                        KeyEvent.KEYCODE_DPAD_UP -> moveBrowseFocus(holder, -1) { it.binding.repoEnableToggle }
-                        else -> false
-                    }
-                }
-            }
         }
 
         with(holder.binding.repoDragHandle) {
@@ -338,7 +317,7 @@ class RepoCardAdapter(
                                 }
                                 true
                             } else {
-                                moveBrowseFocus(holder, -1) { it.binding.repoDragHandle }
+                                false
                             }
                         }
                         KeyEvent.KEYCODE_DPAD_DOWN -> {
@@ -349,7 +328,7 @@ class RepoCardAdapter(
                                 }
                                 true
                             } else {
-                                moveBrowseFocus(holder, 1) { it.binding.repoDragHandle }
+                                false
                             }
                         }
                         KeyEvent.KEYCODE_DPAD_RIGHT -> {
@@ -395,21 +374,59 @@ class RepoCardAdapter(
             setOnClickListener {
                 onConfigure?.invoke(item)
             }
-            setOnKeyListener { _, keyCode, event ->
-                if (event.action != KeyEvent.ACTION_DOWN) {
-                    false
-                } else {
-                    when (keyCode) {
-                        KeyEvent.KEYCODE_DPAD_DOWN -> moveBrowseFocus(holder, 1) { it.binding.repoSettingsButton }
-                        KeyEvent.KEYCODE_DPAD_UP -> moveBrowseFocus(holder, -1) { it.binding.repoSettingsButton }
-                        else -> false
+        }
+
+        wireFocus(holder)
+        holder.binding.repoCardRoot.isFocusable = false
+        holder.binding.repoCardRoot.setOnLongClickListener { onLongClick(item); true }
+    }
+
+    private fun wireFocus(holder: VH) {
+        val b = holder.binding
+        val top = buildList<View> {
+            if (b.repoEnableToggle.visibility == View.VISIBLE) add(b.repoEnableToggle)
+            if (b.repoInfoButton.visibility == View.VISIBLE) add(b.repoInfoButton)
+            if (b.repoDragHandle.visibility == View.VISIBLE) add(b.repoDragHandle)
+        }
+        val bottom = buildList<View> {
+            if (b.repoSettingsButton.visibility == View.VISIBLE) add(b.repoSettingsButton)
+            add(b.repoBrowseButton)
+        }
+
+        top.forEachIndexed { index, view ->
+            view.nextFocusLeftId = if (index > 0) top[index - 1].id else View.NO_ID
+            view.nextFocusRightId = if (index < top.lastIndex) top[index + 1].id else View.NO_ID
+            view.nextFocusUpId = View.NO_ID
+            view.nextFocusDownId = bottom.first().id
+        }
+        bottom.forEachIndexed { index, view ->
+            val selector: (VH) -> View = if (view.id == R.id.repoSettingsButton) {
+                { h -> h.binding.repoSettingsButton }
+            } else {
+                { h -> h.binding.repoBrowseButton }
+            }
+            view.nextFocusLeftId = if (index > 0) bottom[index - 1].id else View.NO_ID
+            view.nextFocusRightId = if (index < bottom.lastIndex) bottom[index + 1].id else View.NO_ID
+            view.nextFocusUpId = top.lastOrNull()?.id ?: View.NO_ID
+            view.nextFocusDownId = View.NO_ID
+            view.setOnKeyListener { _, keyCode, event ->
+                if (event.action != KeyEvent.ACTION_DOWN) return@setOnKeyListener false
+                when (keyCode) {
+                    KeyEvent.KEYCODE_DPAD_DOWN -> {
+                        Logger.log("REPO_FOCUS: down from ${view.id} pos=${holder.absoluteAdapterPosition}")
+                        moveBrowseFocus(holder, 1, selector)
+                        true
                     }
+                    KeyEvent.KEYCODE_DPAD_UP -> {
+                        if (top.isNotEmpty()) return@setOnKeyListener false
+                        Logger.log("REPO_FOCUS: up from ${view.id} pos=${holder.absoluteAdapterPosition}")
+                        moveBrowseFocus(holder, -1, selector)
+                        true
+                    }
+                    else -> false
                 }
             }
         }
-
-        holder.binding.repoCardRoot.isFocusable = false
-        holder.binding.repoCardRoot.setOnLongClickListener { onLongClick(item); true }
     }
 
     private fun moveBrowseFocus(
@@ -423,8 +440,18 @@ class RepoCardAdapter(
         val target = current + delta
         if (target < 0) return onExitTop?.invoke() ?: false
         if (target >= itemCount) return false
-        val vh = rv.findViewHolderForAdapterPosition(target) as? VH ?: return false
-        if (vh.itemView.parent == null) return false
+        val vh = rv.findViewHolderForAdapterPosition(target) as? VH
+        if (vh == null || vh.itemView.parent == null) {
+            rv.scrollToPosition(target)
+            rv.post {
+                (rv.findViewHolderForAdapterPosition(target) as? VH)?.let { next ->
+                    Logger.log("REPO_FOCUS: deferred focus pos=$target view=${request(next).id}")
+                    request(next).requestFocus()
+                }
+            }
+            return true
+        }
+        Logger.log("REPO_FOCUS: focus pos=$target view=${request(vh).id}")
         return request(vh).requestFocus()
     }
 

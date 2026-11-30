@@ -39,7 +39,9 @@
 
                 <FrameLayout
                     android:layout_width="140dp"
-                    android:layout_height="match_parent">
+                    android:layout_height="match_parent"
+                    android:clipChildren="true"
+                    android:clipToPadding="true">
 
                     <ImageView
                         android:id="@+id/itemMediaImage"
@@ -48,6 +50,29 @@
                         android:scaleType="centerCrop"
                         tools:ignore="ContentDescription"
                         tools:srcCompat="@tools:sample/backgrounds/scenic" />
+
+                    <View
+                        android:layout_width="56dp"
+                        android:layout_height="56dp"
+                        android:layout_gravity="top|start"
+                        android:layout_marginStart="-20dp"
+                        android:layout_marginTop="-20dp"
+                        android:background="@drawable/bg_episode_number_badge" />
+
+                    <TextView
+                        android:id="@+id/itemEpisodeNumber"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_gravity="top|start"
+                        android:layout_marginStart="3dp"
+                        android:layout_marginTop="3dp"
+                        android:fontFamily="@font/poppins_bold"
+                        android:includeFontPadding="false"
+                        android:minWidth="30dp"
+                        android:gravity="center"
+                        android:textColor="@color/episode_number_badge_text"
+                        android:textSize="20sp"
+                        tools:text="12" />
 
                     <TextView
                         android:id="@+id/itemEpisodeRating"
@@ -162,14 +187,14 @@
                 <View
                     android:id="@+id/itemMediaProgress"
                     android:layout_width="0dp"
-                    android:layout_height="2dp"
+                    android:layout_height="4dp"
                     android:layout_weight="0"
                     android:background="?attr/colorPrimary" />
 
                 <View
                     android:id="@+id/itemMediaProgressEmpty"
                     android:layout_width="0dp"
-                    android:layout_height="2dp"
+                    android:layout_height="4dp"
                     android:layout_weight="1"
                     android:background="#80000000" />
 

@@ -1,8 +1,20 @@
 package ani.sanin.parsers
 
+import ani.sanin.App
 import ani.sanin.Lazier
+import ani.sanin.bridge.AnimeBridgeStore
+import ani.sanin.bridge.BridgedNuvioAnimeParser
+import ani.sanin.bridge.BridgedStremioAnimeParser
+import ani.sanin.cloudstream.CsAnimeParser
+import ani.sanin.cloudstream.CsRepos
+import ani.sanin.cloudstream.CsRuntime
+import ani.sanin.currContext
+import ani.sanin.plugins.nuvio.NuvioRepository
+import ani.sanin.plugins.nuvio.NuvioSources
+import ani.sanin.settings.StremioAddonManager
 import ani.sanin.settings.saving.PrefManager
 import ani.sanin.settings.saving.PrefName
+import ani.sanin.util.SourceFilter
 import eu.kanade.tachiyomi.extension.anime.model.AnimeExtension
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
@@ -12,6 +24,12 @@ object AnimeSources : WatchSources() {
     var pinnedAnimeSources: List<String> = emptyList()
     var providersOrder: List<String> = emptyList()
     var isInitialized = false
+    private var pluginNames: Set<String> = emptySet()
+    private var bridgeNames: Set<String> = emptySet()
+    private var pluginEnglishSaveNames: Set<String> = emptySet()
+    private var lastExtensions: List<AnimeExtension.Installed> = emptyList()
+    private var bridgeSnapshot: Set<String> = emptySet()
+    private var cloudStreamParserCount = 0
 
     val allNativeParsers by lazy {
         listOf(
@@ -25,16 +43,18 @@ object AnimeSources : WatchSources() {
             AnimeJLProvider(),
             LatanimeProvider(),
             AnimeAV1Provider(),
+            AniPmProvider(),
             MKissaProvider(),
         )
     }
 
     private val englishProviderNames = setOf(
         "animegg", "AniWaves", "Reanime", "GojoLive", "MKissa",
-        "AniZone", "ANV", "123Anime"
+        "AniZone", "ANV", "123Anime", "AniPM"
     )
 
-    fun isEnglishProvider(saveName: String): Boolean = saveName in englishProviderNames
+    fun isEnglishProvider(saveName: String): Boolean =
+        saveName in englishProviderNames || saveName in pluginEnglishSaveNames
 
     val orderedNativeParsers: List<NativeAnimeParser>
         get() = allNativeParsers.sortedBy { parser ->
@@ -56,11 +76,19 @@ object AnimeSources : WatchSources() {
 
     override val displayNames: List<String> get() {
         val all = list
-        val extNames = all.filter { it.name !in nativeNames && it.name != "Local" }
-            .map { it.name }
+        val currentPluginNames = all.filter { it.name in pluginNames }.map { it.name }
+        val currentBridgeNames = all.filter { it.name in bridgeNames }.map { it.name }
+        val extNames = all.filter {
+            it.name !in nativeNames && it.name !in pluginNames &&
+                it.name !in bridgeNames && it.name != "Local"
+        }.map { it.name }
         return buildList {
             if (nativeNames.isNotEmpty()) add("─── Built-in ───")
             addAll(nativeNames)
+            if (currentPluginNames.isNotEmpty()) add("─── Plugins ───")
+            addAll(currentPluginNames)
+            if (currentBridgeNames.isNotEmpty()) add("─── Bridged ───")
+            addAll(currentBridgeNames)
             if (extNames.isNotEmpty()) add("─── Extensions ───")
             addAll(extNames)
         }
@@ -84,31 +112,133 @@ object AnimeSources : WatchSources() {
     }
 
     private fun rebuildList(extensions: List<AnimeExtension.Installed>) {
+        lastExtensions = extensions
         val extParsers = createParsersFromExtensions(extensions)
+        val (csParsers, csLaziers) = createParsersFromCsRepos()
+        val (bridgeParsers, bridgeLaziers) = createParsersFromBridgedProviders()
+        cloudStreamParserCount = csParsers.size
+        pluginNames = csLaziers.map { it.name }.toSet()
+        bridgeNames = bridgeLaziers.map { it.name }.toSet()
+        pluginEnglishSaveNames = (
+            csParsers.filter { it.language == "English" }.map { it.saveName } +
+                bridgeParsers.filter { it.language == "English" }.map { it.saveName }
+            ).toSet()
         list = buildList {
-            nativeParsers.forEach { add(Lazier({ it }, it.name)) }
-            addAll(extParsers)
+            if (SourceFilter.isAnimeAllowed(SourceFilter.INBUILT)) {
+                nativeParsers.forEach { add(Lazier({ it }, it.name)) }
+            }
+            if (SourceFilter.isAnimeAllowed(SourceFilter.BRIDGED)) {
+                addAll(csLaziers)
+                addAll(bridgeLaziers)
+            }
+            if (SourceFilter.isAnimeAllowed(SourceFilter.ANIYOMI)) {
+                addAll(extParsers)
+            }
             add(Lazier({ LocalAnimeParser() }, "Local"))
         }
+        bridgeSnapshot = AnimeBridgeStore.snapshot()
     }
 
     fun rebuildNativeParsers() {
-        val extParsers = list.filter { it.name !in nativeNames && it.name != "Local" }
+        if (refreshIfBridgeChanged()) return
+        val pluginParsers = list.filter { it.name in pluginNames }
+        val bridgeParsers = list.filter { it.name in bridgeNames }
+        val extParsers = list.filter {
+            it.name !in nativeNames && it.name !in pluginNames &&
+                it.name !in bridgeNames && it.name != "Local"
+        }
         list = buildList {
-            nativeParsers.forEach { add(Lazier({ it }, it.name)) }
-            addAll(extParsers)
+            if (SourceFilter.isAnimeAllowed(SourceFilter.INBUILT)) {
+                nativeParsers.forEach { add(Lazier({ it }, it.name)) }
+            }
+            if (SourceFilter.isAnimeAllowed(SourceFilter.BRIDGED)) {
+                addAll(pluginParsers)
+                addAll(bridgeParsers)
+            }
+            if (SourceFilter.isAnimeAllowed(SourceFilter.ANIYOMI)) {
+                addAll(extParsers)
+            }
             add(Lazier({ LocalAnimeParser() }, "Local"))
         }
     }
 
+    fun applyFilter() {
+        if (isInitialized) rebuildList(lastExtensions)
+    }
+
+    fun refreshPluginSources() {
+        if (!isInitialized) return
+        rebuildList(lastExtensions)
+    }
+
+    fun refreshIfBridgeChanged(): Boolean {
+        if (!isInitialized) return false
+        val bridgeChanged = AnimeBridgeStore.snapshot() != bridgeSnapshot
+        val needsCloudStreamReload = cloudStreamParserCount == 0 && hasBridgedCloudStream()
+        if (!bridgeChanged && !needsCloudStreamReload) return false
+        rebuildList(lastExtensions)
+        return true
+    }
+
+    private fun hasBridgedCloudStream(): Boolean {
+        val context = sourcesContext() ?: return false
+        return runCatching { CsRepos.installed(context) }.getOrDefault(emptyList())
+            .any { AnimeBridgeStore.isBridged(AnimeBridgeStore.CLOUDSTREAM, it.id.substringBefore('#')) }
+    }
+
+    private fun sourcesContext() = currContext() ?: App.instance
+
     fun performReorderAnimeSources() {
-        val extParsers = list.filter { it.name !in nativeNames && it.name != "Local" }
+        if (refreshIfBridgeChanged()) return
+        val pluginParsers = list.filter { it.name in pluginNames }
+        val bridgeParsers = list.filter { it.name in bridgeNames }
+        val extParsers = list.filter {
+            it.name !in nativeNames && it.name !in pluginNames &&
+                it.name !in bridgeNames && it.name != "Local"
+        }
         val sortedExt = sortPinnedAnimeSources(extParsers, pinnedAnimeSources)
         list = buildList {
-            nativeParsers.forEach { add(Lazier({ it }, it.name)) }
-            addAll(sortedExt)
+            if (SourceFilter.isAnimeAllowed(SourceFilter.INBUILT)) {
+                nativeParsers.forEach { add(Lazier({ it }, it.name)) }
+            }
+            if (SourceFilter.isAnimeAllowed(SourceFilter.BRIDGED)) {
+                addAll(pluginParsers)
+                addAll(bridgeParsers)
+            }
+            if (SourceFilter.isAnimeAllowed(SourceFilter.ANIYOMI)) {
+                addAll(sortedExt)
+            }
             add(Lazier({ LocalAnimeParser() }, "Local"))
         }
+    }
+
+    private fun createParsersFromCsRepos(): Pair<List<CsAnimeParser>, List<Lazier<BaseParser>>> {
+        val context = sourcesContext() ?: return emptyList<CsAnimeParser>() to emptyList()
+        val parsers = CsRepos.installed(context)
+            .filter { AnimeBridgeStore.isBridged(AnimeBridgeStore.CLOUDSTREAM, it.id.substringBefore('#')) }
+            .flatMap { source ->
+                CsRuntime.apisFor(context, source).mapIndexed { index, api ->
+                    CsAnimeParser(context, source, api, index)
+                }
+            }
+        return parsers to parsers.map { parser -> Lazier({ parser }, parser.name) }
+    }
+
+    private fun createParsersFromBridgedProviders(): Pair<List<BaseParser>, List<Lazier<BaseParser>>> {
+        val context = sourcesContext() ?: return emptyList<BaseParser>() to emptyList()
+        val nuvioParsers = NuvioRepository.installed(context)
+            .filter {
+                it.enabled && AnimeBridgeStore.isBridged(
+                    AnimeBridgeStore.NUVIO,
+                    NuvioSources.sourceId(it),
+                )
+            }
+            .map { scraper -> BridgedNuvioAnimeParser(context, scraper) }
+        val stremioParsers = StremioAddonManager.installed()
+            .filter { AnimeBridgeStore.isBridged(AnimeBridgeStore.STREMIO, it.transportUrl) }
+            .map { addon -> BridgedStremioAnimeParser(addon) }
+        val parsers = nuvioParsers + stremioParsers
+        return parsers to parsers.map { parser -> Lazier({ parser }, parser.name) }
     }
 
     private fun createParsersFromExtensions(extensions: List<AnimeExtension.Installed>): List<Lazier<BaseParser>> {

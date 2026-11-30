@@ -167,6 +167,9 @@
             android:name=".settings.SettingsExtrasActivity"
             android:parentActivityName=".MainActivity" />
         <activity
+            android:name=".settings.PluginSystemsActivity"
+            android:parentActivityName=".MainActivity" />
+        <activity
             android:name=".settings.ExtensionsActivity"
             android:parentActivityName=".MainActivity"
             android:windowSoftInputMode="adjustResize|stateHidden" />
@@ -199,6 +202,9 @@
             android:parentActivityName=".MainActivity" />
         <activity
             android:name=".cloudstream.CloudStreamRepoDetailActivity"
+            android:parentActivityName=".settings.ExtensionsActivity" />
+        <activity
+            android:name=".plugins.nuvio.NuvioRepoDetailActivity"
             android:parentActivityName=".settings.ExtensionsActivity" />
         <activity
             android:name=".settings.AnimeRepoDetailActivity"

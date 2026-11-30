@@ -21,6 +21,7 @@ import androidx.recyclerview.widget.DiffUtil
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import ani.sanin.R
+import ani.sanin.bridge.AnimeBridgeServerMapper
 import ani.sanin.cloudstream.CsInstalledSource
 import ani.sanin.cloudstream.CsRepos
 import ani.sanin.cloudstream.Rpdb
@@ -51,7 +52,9 @@ import ani.sanin.settings.saving.PrefManager
 import ani.sanin.settings.saving.PrefName
 import ani.sanin.ui.GlassPill
 import ani.sanin.util.FocusEffectUtil
+import ani.sanin.util.failedLabel
 import ani.sanin.util.Logger
+import ani.sanin.util.SourceFilter
 import com.google.android.material.chip.Chip
 import com.google.android.material.chip.ChipGroup
 import com.google.android.material.tabs.TabLayout
@@ -59,6 +62,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -155,6 +159,22 @@ private object RailRepo {
         }
     }
 
+    fun cancelAnime(key: String) {
+        synchronized(lock) {
+            animeJobTokens.remove(key)
+            animeJobs.remove(key)?.cancel()
+            animeWaiters.remove(key)
+        }
+    }
+
+    fun cancelTmdb(key: String) {
+        synchronized(lock) {
+            tmdbJobTokens.remove(key)
+            tmdbJobs.remove(key)?.cancel()
+            tmdbWaiters.remove(key)
+        }
+    }
+
     fun refreshTmdb(mediaId: Int, season: Int?, ep: Int?) {
         synchronized(lock) {
             val prefix = "T:$mediaId|$season|$ep|"
@@ -225,16 +245,26 @@ private object RailRepo {
             val token = Any()
             animeJobTokens[key] = token
             animeJobs[key] = scope.launch {
-                val entry = resolveAnime(
-                    key, token, media, epKey, sourceIndex, currentSourceIndex, parser, sources,
-                )
-                synchronized(lock) {
-                    if (animeJobTokens[key] !== token) return@synchronized
-                    animeJobTokens.remove(key)
-                    animeJobs.remove(key)
-                    if (entry.failedReason == null) animeCache[key] = entry
-                    val waiters = animeWaiters.remove(key) ?: emptyList()
-                    waiters.forEach { it(entry) }
+                var entry: AnimeEntry? = null
+                try {
+                    entry = resolveAnime(
+                        key, token, media, epKey, sourceIndex, currentSourceIndex, parser, sources,
+                    )
+                } finally {
+                    val result = entry
+                    synchronized(lock) {
+                        if (animeJobTokens[key] === token) {
+                            animeJobTokens.remove(key)
+                            animeJobs.remove(key)
+                            if (result != null) {
+                                if (result.failedReason == null) animeCache[key] = result
+                                val waiters = animeWaiters.remove(key) ?: emptyList()
+                                waiters.forEach { it(result) }
+                            } else {
+                                animeWaiters.remove(key)
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -259,58 +289,80 @@ private object RailRepo {
         }
         var target: Episode? = null
         var servers: List<VideoServer> = emptyList()
-        val extractors = mutableListOf<VideoExtractor>()
+        var extractors = mutableListOf<VideoExtractor>()
         var failed: String? = null
-        try {
-            val ep = media.anime?.episodes?.getEpisode(epKey)
-            val t: Episode = if (
-                sourceIndex == currentSourceIndex &&
-                ep?.link != null && ep.sEpisode != null
-            ) {
-                ep
-            } else {
-                val map = withTimeoutOrNull(45_000) {
-                    sources.loadEpisodesFromMedia(sourceIndex, media)
+        var attempt = 0
+        while (true) {
+            try {
+                val ep = media.anime?.episodes?.getEpisode(epKey)
+                val t: Episode = if (
+                    sourceIndex == currentSourceIndex &&
+                    ep?.link != null && ep.sEpisode != null
+                ) {
+                    ep
+                } else {
+                    val map = withTimeoutOrNull(45_000) {
+                        sources.loadEpisodesFromMedia(sourceIndex, media)
+                    }.orEmpty()
+                    val num = ep?.number?.toFloatOrNull()
+                    map.entries.firstOrNull { it.key.toFloatOrNull() == num }?.value
+                        ?: map.entries.firstOrNull { it.key.equals(epKey, true) }?.value
+                        ?: throw Exception("Episode not found in ${parser.name}")
+                }
+                target = t
+                val preferDub = media.selected?.preferDub ?: PrefManager.getVal(PrefName.PreferDub)
+                if (parser.isDubAvailableSeparately()) {
+                    parser.selectDub = preferDub
+                }
+                servers = withTimeoutOrNull(60_000) {
+                    t.link?.let { link ->
+                        t.sEpisode?.let { sEp ->
+                            parser.loadVideoServers(link, t.extra, sEp)
+                        }
+                    }
                 }.orEmpty()
-                val num = ep?.number?.toFloatOrNull()
-                map.entries.firstOrNull { it.key.toFloatOrNull() == num }?.value
-                    ?: map.entries.firstOrNull { it.key.equals(epKey, true) }?.value
-                    ?: throw Exception("Episode not found in ${parser.name}")
-            }
-            target = t
-            val preferDub = media.selected?.preferDub ?: PrefManager.getVal(PrefName.PreferDub)
-            if (sourceIndex != currentSourceIndex && parser.isDubAvailableSeparately()) {
-                parser.selectDub = preferDub
-            }
-            servers = withTimeoutOrNull(60_000) {
-                t.link?.let { link ->
-                    t.sEpisode?.let { sEp ->
-                        parser.loadVideoServers(link, t.extra, sEp)
+                notify(AnimeEntry(servers, emptyList(), null, false, t))
+                Logger.log("SERVER_RAIL: '${parser.name}' ok ${servers.size} servers")
+                if (servers.isNotEmpty()) {
+                    val link = t.link
+                    val sEp = t.sEpisode
+                    if (link != null && sEp != null) {
+                        try {
+                            parser.loadByVideoServers(link, t.extra, sEp, { extractor ->
+                                extractors.add(extractor)
+                                notify(AnimeEntry(servers, extractors.toList(), null, false, t))
+                            }, servers)
+                        } catch (e: kotlinx.coroutines.CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            Logger.log(
+                                android.util.Log.ERROR,
+                                "SERVER_RAIL: '${parser.name}' extractor load failed: ${e.message}",
+                            )
+                        }
                     }
                 }
-            }.orEmpty()
-            notify(AnimeEntry(servers, emptyList(), null, false, t))
-            Logger.log("SERVER_RAIL: '${parser.name}' ok ${servers.size} servers")
-            if (servers.isNotEmpty()) {
-                val link = t.link
-                val sEp = t.sEpisode
-                if (link != null && sEp != null) {
-                    runCatching {
-                        parser.loadByVideoServers(link, t.extra, sEp, { extractor ->
-                            extractors.add(extractor)
-                            notify(AnimeEntry(servers, extractors.toList(), null, false, t))
-                        }, servers)
-                    }.onFailure {
-                        Logger.log(
-                            android.util.Log.ERROR,
-                            "SERVER_RAIL: '${parser.name}' extractor load failed: ${it.message}",
-                        )
-                    }
+                failed = null
+                break
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (attempt == 0) {
+                    attempt++
+                    Logger.log(
+                        android.util.Log.WARN,
+                        "SERVER_RAIL: '${parser.name}' failed (${e.message}); retrying once",
+                    )
+                    target = null
+                    servers = emptyList()
+                    extractors = mutableListOf()
+                    delay(500)
+                    continue
                 }
+                Logger.log(android.util.Log.ERROR, "SERVER_RAIL: '${parser.name}' failed: ${e.message}")
+                failed = e.message ?: "Failed"
+                break
             }
-        } catch (e: Exception) {
-            Logger.log(android.util.Log.ERROR, "SERVER_RAIL: '${parser.name}' failed: ${e.message}")
-            failed = e.message ?: "Failed"
         }
         return AnimeEntry(servers, extractors.toList(), failed, true, target)
     }
@@ -328,7 +380,7 @@ private object RailRepo {
         onUpdate: (TmdbEntry) -> Unit,
     ) {
         synchronized(lock) {
-            tmdbCache[key]?.let {
+            tmdbCache[key]?.takeIf { it.state !is TmdbGroupState.Failed }?.let {
                 onUpdate(it)
                 return
             }
@@ -337,14 +389,37 @@ private object RailRepo {
             val token = Any()
             tmdbJobTokens[key] = token
             tmdbJobs[key] = scope.launch {
-                val entry = resolveTmdb(context, session, season, ep, source, addon)
-                synchronized(lock) {
-                    if (tmdbJobTokens[key] !== token) return@synchronized
-                    tmdbJobTokens.remove(key)
-                    tmdbJobs.remove(key)
-                    tmdbCache[key] = entry
-                    val waiters = tmdbWaiters.remove(key) ?: emptyList()
-                    waiters.forEach { it(entry) }
+                var entry: TmdbEntry? = null
+                try {
+                    var attempt = 0
+                    while (true) {
+                        entry = resolveTmdb(context, session, season, ep, source, addon)
+                        if (entry.state !is TmdbGroupState.Failed || attempt >= 1) break
+                        attempt++
+                        Logger.log(
+                            android.util.Log.WARN,
+                            "SERVER_RAIL: '${source.name}' tmdb failed; retrying once",
+                        )
+                        delay(500)
+                    }
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    entry = TmdbEntry(TmdbGroupState.Failed(e.message ?: "Failed"), true)
+                } finally {
+                    val result = entry
+                    synchronized(lock) {
+                        if (tmdbJobTokens[key] !== token) return@synchronized
+                        tmdbJobTokens.remove(key)
+                        tmdbJobs.remove(key)
+                        if (result != null) {
+                            if (result.state !is TmdbGroupState.Failed) tmdbCache[key] = result
+                            val waiters = tmdbWaiters.remove(key) ?: emptyList()
+                            waiters.forEach { it(result) }
+                        } else {
+                            tmdbWaiters.remove(key)
+                        }
+                    }
                 }
             }
         }
@@ -444,7 +519,7 @@ class ServerRailController(
     private var launching = false
 
     private sealed class Row {
-        data class Header(val name: String, val tag: String?) : Row()
+        data class Header(val name: String, val tag: String?, val failed: Boolean = false) : Row()
         data class TrackHeader(val name: String, val iconRes: Int? = null) : Row()
         data class Track(val entry: TrackEntry, val active: Boolean) : Row()
         data class Video(
@@ -853,6 +928,17 @@ class ServerRailController(
 
     fun isOpen(): Boolean = content.visibility == View.VISIBLE
 
+    private fun railUpTargetId(): Int {
+        val target = if (currentTab == Tab.TRACKS) {
+            tabs.getTabAt(1)?.view?.id ?: R.id.railTabs
+        } else {
+            val selected = if (tmdbSession != null) tmdbSelectedIndex else selectedIndex
+            chipByIndex.getOrNull(selected)?.id ?: R.id.railTabs
+        }
+        Logger.log("RAIL_FOCUS: up target=$target tab=$currentTab")
+        return target
+    }
+
     fun focusFirst() {
         val focusable = rows.indexOfFirst { isFocusableRow(it) }
         if (focusable >= 0) {
@@ -1074,24 +1160,33 @@ class ServerRailController(
         targetServer = null
         targetNotified = false
         val m = media
+        val currentSourceIndex = m.selected?.sourceIndex ?: -1
         if (PrefManager.getVal<Boolean>(PrefName.MakeDefault)) {
             m.selected?.sourceIndex = groups[index].index
             model.saveSelected(m.id, m.selected!!)
+        }
+        val group = groups[index]
+        if (PrefManager.getVal<Int>(PrefName.TmdbServersLoadMode) == 1 &&
+            group.state is AnimeGroupState.Failed
+        ) {
+            group.state = AnimeGroupState.Loading
         }
         buildChips()
         refreshRows()
         if (PrefManager.getVal<Int>(PrefName.TmdbServersLoadMode) == 1) {
             if (changed) {
-                groups.forEachIndexed { i, g -> if (i != index) g.state = AnimeGroupState.Loading }
-                buildChips()
+                groups.forEachIndexed { i, g ->
+                    if (i != index && g.state !is AnimeGroupState.Ready) {
+                        RailRepo.cancelAnime(RailRepo.animeKey(m.id, activeEpisodeKey(), g.index))
+                    }
+                }
             }
-            val group = groups[index]
-            val epKey = activeEpisodeKey()
-            val key = RailRepo.animeKey(m.id, epKey, group.index)
-            if (group.state is AnimeGroupState.Loading) {
+            if (group.state !is AnimeGroupState.Ready) {
+                val epKey = activeEpisodeKey()
+                val key = RailRepo.animeKey(m.id, epKey, group.index)
                 RailRepo.startAnime(
                     key, m, epKey, group.index,
-                    m.selected?.sourceIndex ?: -1, group.parser, sources,
+                    currentSourceIndex, group.parser, sources,
                 ) { entry ->
                     activity.runOnUiThread {
                         if (activity.isFinishing || activity.isDestroyed) return@runOnUiThread
@@ -1110,25 +1205,70 @@ class ServerRailController(
                 rows.add(Row.Header("Loading ${group.name}…", null))
             }
             is AnimeGroupState.Failed -> {
-                rows.add(Row.Header("${group.name} failed", null))
+                rows.add(Row.Header(group.name, null, failed = true))
             }
             is AnimeGroupState.Ready -> {
                 if (state.servers.isEmpty()) {
                     rows.add(Row.Header("No servers in ${group.name}", null))
                     return
                 }
-                if (PrefManager.getVal<Boolean>(PrefName.GroupServersByHostAndLanguageTags)) {
-                    state.servers.forEach { server ->
+                val infos = state.servers.filter { AnimeBridgeServerMapper.isInfo(it) }
+                val playables = state.servers.filterNot { AnimeBridgeServerMapper.isInfo(it) }
+                infos.forEach { server ->
+                    AnimeBridgeServerMapper.infoLink(server)?.let { rows.add(Row.Info(it, null)) }
+                }
+                if (playables.isEmpty()) {
+                    if (infos.isEmpty()) rows.add(Row.Header("No servers in ${group.name}", null))
+                    return
+                }
+                if (playables.any { AnimeBridgeServerMapper.isStream(it) }) {
+                    fun addStream(server: VideoServer) {
+                        val ex = group.extractors.firstOrNull { it.server.name == server.name }
+                            ?: return
+                        if (group.extractionDone && ex.videos.isEmpty()) return
+                        ex.videos.forEachIndexed { idx, _ ->
+                            rows.add(
+                                Row.Video(
+                                    group, ex, idx,
+                                    isFirst = idx == 0,
+                                    isLast = idx == ex.videos.lastIndex,
+                                    server = server,
+                                )
+                            )
+                        }
+                    }
+                    val grouping = PrefManager.getVal<Boolean>(
+                        PrefName.GroupServersByHostAndLanguageTags
+                    ) && playables.size > 1
+                    val byHost = if (grouping) {
+                        playables.groupBy { server ->
+                            AnimeBridgeServerMapper.streamHost(server)
+                                ?: AnimeBridgeServerMapper.label(server)
+                                ?: server.name
+                        }
+                    } else null
+                    if (byHost != null && byHost.size > 1) {
+                        byHost.forEach { (host, servers) ->
+                            val start = rows.size
+                            servers.forEach { addStream(it) }
+                            if (rows.size > start) rows.add(start, Row.Header(host, null))
+                        }
+                    } else {
+                        playables.forEach { addStream(it) }
+                    }
+                } else if (PrefManager.getVal<Boolean>(PrefName.GroupServersByHostAndLanguageTags)) {
+                    playables.forEach { server ->
                         val ex = group.extractors.firstOrNull { it.server.name == server.name }
                         val hasVideos = ex?.videos?.isNotEmpty() == true
                         if (group.extractionDone && !hasVideos) {
                             return@forEach
                         }
+                        val bridgeName = AnimeBridgeServerMapper.displayName(server)
                         val (_, _, parsedAudio) = splitServerTitle(server.name)
                         rows.add(
                             Row.Header(
-                                cleanServerName(server.name),
-                                parsedAudio?.uppercase()
+                                bridgeName ?: cleanServerName(server.name),
+                                if (bridgeName != null) null else parsedAudio?.uppercase()
                                     ?: server.extraData?.get("audio")?.takeIf { it.isNotBlank() }
                                         ?.uppercase(),
                             )
@@ -1147,7 +1287,7 @@ class ServerRailController(
                         }
                     }
                 } else {
-                    state.servers.forEach { server ->
+                    playables.forEach { server ->
                         val ex = group.extractors.firstOrNull { it.server.name == server.name }
                             ?: return@forEach
                         if (group.extractionDone && ex.videos.isEmpty()) {
@@ -1192,10 +1332,13 @@ class ServerRailController(
         tmdbGroups.clear()
         chipByIndex.clear()
         val session = tmdbSession ?: return
-        CsRepos.installed(activity).forEach { source ->
-            tmdbGroups.add(TmdbGroup(source.id, source.name, source.iconUrl, source))
+        if (SourceFilter.isTmdbAllowed(SourceFilter.CLOUDSTREAM)) {
+            CsRepos.installed(activity).forEach { source ->
+                tmdbGroups.add(TmdbGroup(source.id, source.name, source.iconUrl, source))
+            }
         }
-        StremioAddonManager.installed().forEach { addon ->
+        if (SourceFilter.isTmdbAllowed(SourceFilter.STREMIO)) {
+            StremioAddonManager.installed().forEach { addon ->
             val synthetic = CsInstalledSource(
                 id = StremioAddonManager.sourceId(addon),
                 name = addon.manifest.name,
@@ -1215,6 +1358,7 @@ class ServerRailController(
                     addon = addon,
                 )
             )
+            }
         }
         val savedId = PrefManager.getNullableCustomVal(
             "tmdb_source_${session.mediaId}", null, String::class.java,
@@ -1223,12 +1367,12 @@ class ServerRailController(
             .takeIf { it >= 0 }
             ?: tmdbGroups.indexOfFirst { it.key.equals(savedId ?: "", ignoreCase = true) }
                 .takeIf { it >= 0 }
-            ?: 0
+            ?: if (tmdbGroups.isEmpty()) -1 else 0
         val (season, epNum) = tmdbSeasonEp()
         val mode = PrefManager.getVal<Int>(PrefName.TmdbServersLoadMode)
         tmdbGroups.forEachIndexed { i, group ->
             val key = RailRepo.tmdbKey(session.mediaId, season, epNum, group.key)
-            val cached = RailRepo.getTmdb(key)
+            val cached = RailRepo.getTmdb(key)?.takeIf { it.state is TmdbGroupState.Ready }
             if (cached != null) {
                 group.state = cached.state
                 group.rank = when (cached.state) {
@@ -1348,18 +1492,27 @@ class ServerRailController(
         if (PrefManager.getVal<Boolean>(PrefName.MakeDefault) && session != null) {
             PrefManager.setCustomVal("tmdb_source_${session.mediaId}", tmdbGroups[index].key)
         }
+        val group = tmdbGroups[index]
+        val mode = PrefManager.getVal<Int>(PrefName.TmdbServersLoadMode)
+        if (mode == 1) {
+            if (group.state is TmdbGroupState.Failed) {
+                group.state = TmdbGroupState.Loading
+                group.rank = 1
+                group.arrivalSeq = Int.MAX_VALUE
+            }
+            if (changed && session != null) {
+                val (season, epNum) = tmdbSeasonEp()
+                tmdbGroups.forEachIndexed { i, g ->
+                    if (i != index && g.state !is TmdbGroupState.Ready) {
+                        RailRepo.cancelTmdb(RailRepo.tmdbKey(session.mediaId, season, epNum, g.key))
+                    }
+                }
+            }
+        }
         buildChips()
         refreshRows()
-        if (PrefManager.getVal<Int>(PrefName.TmdbServersLoadMode) == 1) {
-            if (changed) {
-                tmdbGroups.forEachIndexed { i, g ->
-                    if (i != index) g.state = TmdbGroupState.Loading
-                }
-                buildChips()
-            }
-            if (tmdbGroups[index].state is TmdbGroupState.Loading) {
-                startTmdbGroup(index)
-            }
+        if (mode == 1 && group.state !is TmdbGroupState.Ready) {
+            startTmdbGroup(index)
         }
     }
 
@@ -1370,7 +1523,7 @@ class ServerRailController(
                 rows.add(Row.Header("Loading ${group.name}…", null))
             }
             is TmdbGroupState.Failed -> {
-                rows.add(Row.Header("${group.name} failed", null))
+                rows.add(Row.Header(group.name, null, failed = true))
             }
             is TmdbGroupState.Ready -> {
                 val playable = state.links.filter { it.url.isNotBlank() }
@@ -1516,7 +1669,7 @@ class ServerRailController(
                 val group = tmdbGroups.getOrNull(index) ?: return@forEachIndexed
                 chip.text = when (val st = group.state) {
                     is TmdbGroupState.Loading -> "${group.name} ·"
-                    is TmdbGroupState.Failed -> "${group.name} (failed)"
+                    is TmdbGroupState.Failed -> failedLabel(group.name)
                     is TmdbGroupState.Ready -> {
                         val playable = st.links.count { it.url.isNotBlank() } +
                             st.recommendations.size + st.infos.size
@@ -1527,7 +1680,7 @@ class ServerRailController(
                 val group = groups.getOrNull(index) ?: return@forEachIndexed
                 chip.text = when (val st = group.state) {
                     is AnimeGroupState.Loading -> "${group.name} ·"
-                    is AnimeGroupState.Failed -> "${group.name} (failed)"
+                    is AnimeGroupState.Failed -> failedLabel(group.name)
                     is AnimeGroupState.Ready -> if (st.servers.isNotEmpty()) group.name else "${group.name} ·"
                 }
             }
@@ -1812,6 +1965,8 @@ class ServerRailController(
 
         override fun onBindViewHolder(holder: RailViewHolder, position: Int) {
             holder.clearStartIcon()
+            val firstFocusable = adapterRows.indexOfFirst { isFocusableRow(it) }
+            holder.itemView.nextFocusUpId = if (position == firstFocusable) railUpTargetId() else View.NO_ID
             when (val row = adapterRows[position]) {
                 is Row.Header -> holder.bindHeader(row)
                 is Row.TrackHeader -> holder.bindTrackHeader(row)
@@ -1883,7 +2038,7 @@ class ServerRailController(
         fun bindHeader(row: Row.Header) {
             val b = rowB ?: return
             b.root.background = null
-            b.urlQuality.text = row.name
+            b.urlQuality.text = if (row.failed) failedLabel(row.name) else row.name
             b.urlQuality.textSize = 14f
             b.urlQuality.alpha = 0.6f
             b.urlQuality.setTypeface(null, android.graphics.Typeface.NORMAL)
@@ -1990,22 +2145,37 @@ class ServerRailController(
                 showTopRim = row.isFirst,
                 selected = selected,
             )
-            b.urlQuality.text =
-                video?.quality?.takeIf { it > 0 }?.let { "${it}p" } ?: "Auto"
+            val bridgeStream = row.server?.takeIf { AnimeBridgeServerMapper.isStream(it) }
+            val bridgeLabel = bridgeStream?.let { AnimeBridgeServerMapper.label(it) }
+            val (bridgeTitle, bridgeHint) = bridgeLabel?.let { splitStreamLabel(it) }
+                ?: (null to null)
+            b.urlQuality.text = bridgeTitle
+                ?: video?.quality?.takeIf { it > 0 }?.let { "${it}p" } ?: "Auto"
             b.urlQuality.textSize = 15f
             b.urlQuality.alpha = 1f
             b.urlQuality.setTypeface(null, android.graphics.Typeface.NORMAL)
             b.urlQuality.setTextColor(
                 b.root.context.getThemeColor(com.google.android.material.R.attr.colorSecondary)
             )
-            val note = listOfNotNull(
-                when (video?.format) {
-                    VideoType.M3U8 -> "M3U8"
-                    VideoType.DASH -> "DASH"
-                    else -> null
-                },
-                video?.extraNote?.takeIf { it.isNotBlank() },
-            ).joinToString(" · ")
+            val format = when (video?.format) {
+                VideoType.M3U8 -> "M3U8"
+                VideoType.DASH -> "DASH"
+                else -> null
+            }
+            val note = if (bridgeStream != null) {
+                val detail = AnimeBridgeServerMapper.details(bridgeStream)
+                    ?.let { multiLineNote(it) }
+                    ?: bridgeHint
+                listOfNotNull(
+                    AnimeBridgeServerMapper.streamHost(bridgeStream),
+                    detail,
+                ).joinToString("\n")
+            } else {
+                listOfNotNull(
+                    format,
+                    video?.extraNote?.takeIf { it.isNotBlank() },
+                ).joinToString(" · ")
+            }
             if (note.isBlank()) {
                 b.urlNote.isVisible = false
             } else {
@@ -2020,7 +2190,7 @@ class ServerRailController(
                 b.urlTag.alpha = 1f
                 b.urlTag.isVisible = true
             } else {
-                val audio = if (row.server != null) {
+                val audio = if (row.server != null && AnimeBridgeServerMapper.displayName(row.server) == null) {
                     splitServerTitle(row.server.name).third?.uppercase()
                         ?: row.server.extraData?.get("audio")?.takeIf { it.isNotBlank() }?.uppercase()
                 } else null

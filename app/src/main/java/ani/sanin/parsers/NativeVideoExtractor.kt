@@ -29,31 +29,40 @@ class NativeVideoExtractor(override val server: VideoServer) : VideoExtractor() 
             }
         }
 
+        val forced = extraData?.get("videoType")
+        val parseMaster = extraData?.get("parseMaster")?.equals("1", ignoreCase = true) == true
         val format = when {
+            forced.equals("m3u8", ignoreCase = true) -> VideoType.M3U8
+            forced.equals("dash", ignoreCase = true) -> VideoType.DASH
+            parseMaster -> VideoType.M3U8
             url.contains(".m3u8", ignoreCase = true) -> VideoType.M3U8
             url.contains(".mpd", ignoreCase = true) -> VideoType.DASH
             else -> VideoType.CONTAINER
         }
 
-        val videos = mutableListOf(
-            Video(
-                quality = null,
-                format = format,
-                file = FileUrl(url, headers),
-                size = null
+        val videos = mutableListOf<Video>()
+        if (format == VideoType.M3U8 && (!isLocalProxyUrl(url) || parseMaster)) {
+            val parsed = parseHlsMaster(url, headers, allowAudioGroups = parseMaster)
+            if (parsed.isNotEmpty()) {
+                videos.addAll(parsed)
+            }
+        }
+        if (videos.isEmpty()) {
+            videos.add(
+                Video(
+                    quality = null,
+                    format = format,
+                    file = FileUrl(url, headers),
+                    size = null
+                )
             )
-        )
-
-        if (url.contains(".m3u8", ignoreCase = true) && !isLocalProxyUrl(url)) {
-            val parsed = parseHlsMaster(url, headers)
-            videos.addAll(parsed)
-        } else if (url.contains(".mpd", ignoreCase = true)) {
+        } else if (format == VideoType.DASH) {
 
         } else {
 
         }
 
-        val subtitles = parseSubtitles(server.extraData?.get("subtitles"))
+        val subtitles = parseAnimeSubtitles(server.extraData?.get("subtitles"))
         val timestamps = parseTimestamps(server.extraData)
 
         return VideoContainer(videos, subtitles, timestamps = timestamps)
@@ -93,7 +102,17 @@ class NativeVideoExtractor(override val server: VideoServer) : VideoExtractor() 
             host == "127.0.0.1" || host == "localhost"
         }.getOrDefault(false)
 
-    private suspend fun parseHlsMaster(masterUrl: String, headers: Map<String, String>): List<Video> {
+    private fun variantProxyUrl(masterUrl: String, variant: Int): String {
+        val cleaned = masterUrl.replace(Regex("([?&])variant=[^&]*"), "$1").trimEnd('?', '&')
+        val separator = if (cleaned.contains('?')) "&" else "?"
+        return "$cleaned${separator}variant=$variant"
+    }
+
+    private suspend fun parseHlsMaster(
+        masterUrl: String,
+        headers: Map<String, String>,
+        allowAudioGroups: Boolean = false,
+    ): List<Video> {
         return withContext(Dispatchers.IO) {
             try {
                 val masterHost = runCatching { URI(masterUrl).host }.getOrNull()
@@ -135,7 +154,7 @@ class NativeVideoExtractor(override val server: VideoServer) : VideoExtractor() 
                     it.trim().startsWith("#EXT-X-MEDIA:", ignoreCase = true) &&
                         it.contains("TYPE=AUDIO", ignoreCase = true)
                 }
-                if (hasAudioGroup) {
+                if (hasAudioGroup && !allowAudioGroups) {
                     parsedVariants.map { it.third }.firstOrNull()?.let { variantUrl ->
                         runCatching { warmGet(variantUrl, baseHeaders) }
                         segmentAndKeyUrls(variantUrl, baseHeaders).forEach { url ->
@@ -162,18 +181,21 @@ class NativeVideoExtractor(override val server: VideoServer) : VideoExtractor() 
                         size = null
                     )
                 )
-                parsedVariants.forEach { (quality, bw, variantUrl) ->
+                val useVariantProxy = allowAudioGroups && isLocalProxyUrl(masterUrl)
+                parsedVariants.forEachIndexed { index, (quality, bw, variantUrl) ->
+                    val playbackUrl = if (useVariantProxy) variantProxyUrl(masterUrl, index) else variantUrl
                     videos.add(
                         Video(
                             quality = quality,
                             format = VideoType.M3U8,
-                            file = FileUrl(variantUrl, baseHeaders),
+                            file = FileUrl(playbackUrl, baseHeaders),
                             size = if (bw != null) bw.toDouble() else null
                         )
                     )
                 }
 
-                videos.sortedByDescending { it.quality ?: 0 }
+                listOf(videos.first { it.quality == null }) +
+                    videos.filter { it.quality != null }.sortedByDescending { it.quality ?: 0 }
             } catch (_: Exception) {
                 emptyList()
             }
@@ -249,29 +271,5 @@ class NativeVideoExtractor(override val server: VideoServer) : VideoExtractor() 
 
     private fun warmGet(url: String, headers: Map<String, String>) {
         okHttpClient.newCall(buildRequest(url, headers)).execute().use { }
-    }
-
-    private fun parseSubtitles(jsonStr: String?): List<Subtitle> {
-        if (jsonStr.isNullOrBlank()) return emptyList()
-        return try {
-            val array = Mapper.json.parseToJsonElement(jsonStr) as? JsonArray ?: return emptyList()
-            array.mapNotNull { element ->
-                val obj = element as? JsonObject ?: return@mapNotNull null
-                val subUrl = (obj["url"] as? JsonPrimitive)?.contentOrNull ?: return@mapNotNull null
-                val lang = (obj["language"] as? JsonPrimitive)?.contentOrNull ?: "Unknown"
-                val typeStr = (obj["type"] as? JsonPrimitive)?.contentOrNull
-                val type = when (typeStr?.lowercase()) {
-                    "ass", "ssa" -> SubtitleType.ASS
-                    "srt" -> SubtitleType.SRT
-                    else -> SubtitleType.VTT
-                }
-                val headers = (obj["headers"] as? JsonObject)?.entries?.mapNotNull { (key, value) ->
-                    (value as? JsonPrimitive)?.contentOrNull?.let { key to it }
-                }?.toMap().orEmpty()
-                Subtitle(language = lang, file = FileUrl(subUrl, headers), type = type)
-            }
-        } catch (_: Exception) {
-            emptyList()
-        }
     }
 }

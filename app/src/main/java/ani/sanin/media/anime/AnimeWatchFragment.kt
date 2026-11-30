@@ -31,9 +31,6 @@ import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import android.widget.Button
 import ani.sanin.R
-import ani.sanin.connections.anilist.Anilist
-import ani.sanin.connections.mal.MAL
-import ani.sanin.media.MediaListDialogFragment
 import ani.sanin.px
 import ani.sanin.connections.LogoApi
 import ani.sanin.databinding.FragmentMediaSourceBinding
@@ -165,7 +162,6 @@ class AnimeWatchFragment : Fragment() {
                 val scrollOffset = recyclerView.computeVerticalScrollOffset().toFloat()
                 val logo = binding.mediaWatchLogo
                 val title = binding.mediaWatchTitle
-                val addToList = binding.mediaWatchAddToList
                 val maxTranslate = 200f.px.toFloat()
                 val translation = -minOf(scrollOffset, maxTranslate)
                 val alpha = 1f - (translation / -maxTranslate)
@@ -173,8 +169,6 @@ class AnimeWatchFragment : Fragment() {
                 logo.alpha = alpha
                 title.translationY = translation
                 title.alpha = alpha
-                addToList.translationY = translation
-                addToList.alpha = alpha
 
                 val position = gridLayoutManager.findFirstVisibleItemPosition()
                 if (!hideScrollTop && position > 2) {
@@ -207,34 +201,6 @@ class AnimeWatchFragment : Fragment() {
                     }
                 }
 
-                val rescueMode: Boolean = PrefManager.getVal(PrefName.RescueMode)
-                fun updateAddToList() {
-                    val statuses: Array<String> = resources.getStringArray(R.array.status)
-                    val statusStrings = resources.getStringArray(R.array.status_anime)
-                    val userStatus =
-                        if (media.userStatus != null) statusStrings[statuses.indexOf(media.userStatus).coerceAtLeast(0)] else statusStrings[0]
-                    if (media.userStatus != null) {
-                        binding.mediaWatchAddToList.visibility = View.VISIBLE
-                        binding.mediaWatchAddToList.text = userStatus
-                    } else {
-                        binding.mediaWatchAddToList.setText(R.string.add_list)
-                    }
-                }
-                updateAddToList()
-                val fm = requireActivity().supportFragmentManager
-                binding.mediaWatchAddToList.setOnClickListener {
-                    if (rescueMode) {
-                        if (MAL.token != null) {
-                            if (fm.findFragmentByTag("dialog") == null)
-                                MediaListDialogFragment().show(fm, "dialog")
-                        } else snackString("Please login to MAL")
-                    } else if (Anilist.userid != null) {
-                        if (fm.findFragmentByTag("dialog") == null)
-                            MediaListDialogFragment().show(fm, "dialog")
-                    } else snackString(getString(R.string.please_login_anilist))
-                }
-                FocusEffectUtil.applyFocusListener(binding.mediaWatchAddToList)
-
                 if (!sourceMemoryApplied) {
                     sourceMemoryApplied = true
                     if (!PrefManager.getVal<Boolean>(PrefName.SmartSourcePersistence)) {
@@ -261,6 +227,7 @@ class AnimeWatchFragment : Fragment() {
                 binding.mediaInfoProgressBar.visibility = progress
 
                 if (!loaded) {
+                    AnimeSources.refreshIfBridgeChanged()
                     model.watchSources = if (media.isAdult) HAnimeSources else AnimeSources
                     val lastSourceIndex = model.watchSources!!.list.lastIndex
                     if (media.selected!!.sourceIndex !in 0..lastSourceIndex) {
@@ -297,6 +264,11 @@ class AnimeWatchFragment : Fragment() {
                         if (offline && !isLocal) {
                             Logger.log(Log.WARN, "Watch: offline detected, switching to source idx ${model.watchSources!!.list.lastIndex}")
                             media.selected!!.sourceIndex = model.watchSources!!.list.lastIndex
+                        }
+                        model.watchSources?.get(media.selected!!.sourceIndex)?.let { parser ->
+                            if (parser.isDubAvailableSeparately()) {
+                                parser.selectDub = media.selected!!.preferDub
+                            }
                         }
 
                         model.loadEpisodes(media, media.selected!!.sourceIndex)
@@ -470,6 +442,23 @@ class AnimeWatchFragment : Fragment() {
     fun multiDelete(episodeNumber: String? = null, n: Int) {
     }
 
+    fun onSourceFilterChanged() {
+        if (!::media.isInitialized || !loaded) return
+        AnimeSources.applyFilter()
+        val watchSources = model.watchSources ?: return
+        val selected = media.selected ?: return
+        val lastIndex = watchSources.list.lastIndex
+        if (selected.sourceIndex !in 0..lastIndex) {
+            selected.sourceIndex = 0
+            selected.server = null
+            model.saveSelected(media.id, selected)
+            media.selected = selected
+        }
+        if (::headerAdapter.isInitialized) headerAdapter.notifyDataSetChanged()
+        reload()
+        loadEpisodes(selected.sourceIndex, true)
+    }
+
     fun onSourceChange(i: Int): AnimeParser {
         cancelLoadEpisodesJob("onSourceChange")
         val oldIdx = media.selected?.sourceIndex ?: -1
@@ -494,6 +483,9 @@ class AnimeWatchFragment : Fragment() {
         model.saveSelected(media.id, selected)
         media.selected = selected
         val parser = model.watchSources?.get(i)!!
+        if (parser.isDubAvailableSeparately()) {
+            parser.selectDub = selected.preferDub
+        }
         if (PrefManager.getVal<Boolean>(PrefName.SmartSourcePersistence)) {
             PrefManager.setVal(PrefName.LastAnimeSource, parser.name)
         }
@@ -522,6 +514,8 @@ class AnimeWatchFragment : Fragment() {
             model.forceLoadEpisode(media, selected.sourceIndex)
         }
     }
+
+    fun isEpisodesLoading(): Boolean = loadEpisodesJob?.isActive == true
 
     fun loadEpisodes(i: Int, invalidate: Boolean) {
         cancelLoadEpisodesJob("loadEpisodes($i,$invalidate)")
@@ -852,6 +846,15 @@ class AnimeWatchFragment : Fragment() {
     override fun onResume() {
         super.onResume()
         Logger.log("Watch: onResume")
+        if (loaded && AnimeSources.refreshIfBridgeChanged()) {
+            val selected = if (::media.isInitialized) media.selected else null
+            if (selected != null && selected.sourceIndex !in AnimeSources.list.indices) {
+                selected.sourceIndex = 0
+                selected.server = null
+                model.saveSelected(media.id, selected)
+            }
+            if (::headerAdapter.isInitialized) headerAdapter.notifyDataSetChanged()
+        }
         binding.mediaInfoProgressBar.visibility = progress
         binding.mediaSourceRecycler.layoutManager?.onRestoreInstanceState(state)
 
